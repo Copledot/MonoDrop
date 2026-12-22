@@ -14,6 +14,7 @@ Descarga videos en hasta 4K o extrae únicamente el audio en el formato que nece
 - **Modo Solo Audio:** extrae y convierte audio en `MP3`, `M4A`, `FLAC`, `WAV`, `OPUS`, `OGG` o `AAC` con selector de bitrate (`Mejor / Original`, `320`, `256`, `192` o `128 kbps`), conservando metadatos y carátula.
 - **Cola de descargas en tiempo real:** progreso en vivo, velocidad, tamaño, ETA, cancelación y acceso directo al archivo en el Explorador.
 - **Opciones avanzadas:** cookies del navegador (Edge, Chrome, Firefox, Brave, Opera), playlists completas y selector nativo de carpeta.
+- **9 idiomas integrados:** Español, Inglés, Chino simplificado, Chino tradicional, Italiano, Francés, Portugués, Japonés y Alemán (cambiables desde *Acerca de*).
 - **Siempre actualizado:** botón integrado para actualizar `yt-dlp` y sistema de **actualizaciones automáticas** vía GitHub Releases.
 
 ---

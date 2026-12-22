@@ -48,6 +48,7 @@ const GITHUB_REPO: &str = "Copledot/MonoDrop";
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
+const I18N_JS: &str = include_str!("../web/i18n.js");
 const APP_JS: &str = include_str!("../web/app.js");
 const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
@@ -88,7 +89,7 @@ struct AppState {
     default_download_dir: PathBuf,
     jobs: RwLock<HashMap<String, DownloadJob>>,
     job_order: RwLock<Vec<String>>,
-    job_pids: Mutex<HashMap<String, u32>>,
+    job_cancels: Mutex<HashMap<String, Arc<Notify>>>,
     cancelled_jobs: Mutex<HashMap<String, bool>>,
     setup: RwLock<SetupState>,
     shutdown: Arc<Notify>,
@@ -243,7 +244,7 @@ fn main() {
                 default_download_dir,
                 jobs: RwLock::new(HashMap::new()),
                 job_order: RwLock::new(Vec::new()),
-                job_pids: Mutex::new(HashMap::new()),
+                job_cancels: Mutex::new(HashMap::new()),
                 cancelled_jobs: Mutex::new(HashMap::new()),
                 setup: RwLock::new(SetupState {
                     running: false,
@@ -285,7 +286,7 @@ fn main() {
                 default_download_dir,
                 jobs: RwLock::new(HashMap::new()),
                 job_order: RwLock::new(Vec::new()),
-                job_pids: Mutex::new(HashMap::new()),
+                job_cancels: Mutex::new(HashMap::new()),
                 cancelled_jobs: Mutex::new(HashMap::new()),
                 setup: RwLock::new(SetupState {
                     running: false,
@@ -356,6 +357,7 @@ fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/styles.css", get(serve_css))
+        .route("/i18n.js", get(serve_i18n))
         .route("/app.js", get(serve_js))
         .route("/api/status", get(api_status))
         .route("/api/setup", post(api_setup))
@@ -403,6 +405,16 @@ async fn serve_css() -> impl IntoResponse {
             (header::CACHE_CONTROL, "no-store"),
         ],
         STYLES_CSS,
+    )
+}
+
+async fn serve_i18n() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        I18N_JS,
     )
 }
 
@@ -962,9 +974,12 @@ async fn execute_download(
         }
     };
 
-    if let Some(pid) = child.id() {
-        state.job_pids.lock().await.insert(job_id.clone(), pid);
-    }
+    let cancel_notify = Arc::new(Notify::new());
+    state
+        .job_cancels
+        .lock()
+        .await
+        .insert(job_id.clone(), cancel_notify.clone());
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1050,11 +1065,17 @@ async fn execute_download(
         collected
     });
 
-    let status = child.wait().await;
+    let status = tokio::select! {
+        res = child.wait() => res,
+        _ = cancel_notify.notified() => {
+            let _ = child.kill().await;
+            child.wait().await
+        }
+    };
     let _ = out_task.await;
     let stderr_text = err_task.await.unwrap_or_default();
 
-    state.job_pids.lock().await.remove(&job_id);
+    state.job_cancels.lock().await.remove(&job_id);
     let was_cancelled = state
         .cancelled_jobs
         .lock()
@@ -1106,8 +1127,8 @@ async fn api_cancel_job(
         j.status = "cancelled".into();
     }
 
-    if let Some(pid) = state.job_pids.lock().await.get(&req.id).copied() {
-        kill_process_tree(pid);
+    if let Some(notify) = state.job_cancels.lock().await.get(&req.id).cloned() {
+        notify.notify_one();
     }
 
     Json(json!({ "ok": true }))
@@ -1314,52 +1335,18 @@ async fn api_check_update() -> Json<Value> {
     }))
 }
 
-async fn api_install_update(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<InstallUpdateReq>,
-) -> Json<Value> {
+async fn api_install_update(Json(req): Json<InstallUpdateReq>) -> Json<Value> {
     let url = req.installer_url.trim();
     if !url.starts_with("https://") {
         return Json(json!({ "ok": false, "error": "URL de instalador no valida." }));
     }
 
-    let client = match reqwest::Client::builder()
-        .user_agent(format!("MonoDrop/{APP_VERSION}"))
-        .build()
+    #[cfg(windows)]
     {
-        Ok(c) => c,
-        Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
-    };
-
-    let bytes = match client.get(url).send().await {
-        Ok(r) => match r.error_for_status() {
-            Ok(ok_r) => match ok_r.bytes().await {
-                Ok(b) => b,
-                Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
-            },
-            Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
-        },
-        Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
-    };
-
-    let temp_installer = std::env::temp_dir().join("MonoDrop-Update-install.exe");
-    if let Err(e) = fs::write(&temp_installer, &bytes) {
-        return Json(json!({ "ok": false, "error": format!("No se pudo guardar el instalador: {e}") }));
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(url)
+            .spawn();
     }
-
-    if let Err(e) = std::process::Command::new(&temp_installer).spawn() {
-        return Json(json!({ "ok": false, "error": format!("No se pudo ejecutar el instalador: {e}") }));
-    }
-
-    let notify = state.shutdown.clone();
-    let proxy = state.ui_proxy.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        notify.notify_one();
-        if let Some(p) = proxy {
-            let _ = p.send_event(UserEvent::Quit);
-        }
-    });
 
     Json(json!({ "ok": true }))
 }
@@ -1371,10 +1358,8 @@ async fn api_open_url(Json(req): Json<OpenUrlReq>) -> Json<Value> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(url)
             .spawn();
     }
     Json(json!({ "ok": true }))
@@ -1419,17 +1404,6 @@ async fn api_shutdown(State(state): State<Arc<AppState>>) -> Json<Value> {
         }
     });
     Json(json!({ "ok": true }))
-}
-
-fn kill_process_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
 }
 
 fn clean_error(raw: &str) -> String {

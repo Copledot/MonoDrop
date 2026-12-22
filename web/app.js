@@ -1,17 +1,22 @@
 const state = {
   mode: "video",
+  lang: "es",
   ready: false,
   inspected: null,
   lastInspectedUrl: "",
   defaultDir: "",
   lastJobCount: 0,
-  lastJobsJson: ""
+  lastJobsJson: "",
+  aboutData: null,
+  lastStatusData: null
 };
 
 const els = {
+  subTitle: document.querySelector(".ed-sub"),
   engineBadge: document.getElementById("engineBadge"),
   engineBadgeText: document.getElementById("engineBadgeText"),
   setupBanner: document.getElementById("setupBanner"),
+  setupTitle: document.querySelector("#setupBanner strong"),
   setupMessage: document.getElementById("setupMessage"),
   setupProgressWrap: document.getElementById("setupProgressWrap"),
   setupProgressBar: document.getElementById("setupProgressBar"),
@@ -19,13 +24,14 @@ const els = {
   btnUpdateEngines: document.getElementById("btnUpdateEngines"),
   btnOpenDownloads: document.getElementById("btnOpenDownloads"),
   btnUpdateBadge: document.getElementById("btnUpdateBadge"),
+  langSelect: document.getElementById("langSelect"),
   btnAbout: document.getElementById("btnAbout"),
   aboutModal: document.getElementById("aboutModal"),
   btnCloseAbout: document.getElementById("btnCloseAbout"),
   aboutVersion: document.getElementById("aboutVersion"),
   aboutDesc: document.getElementById("aboutDesc"),
-  aboutStack: document.getElementById("aboutStack"),
-  aboutRepo: document.getElementById("aboutRepo"),
+  aboutLangLabel: document.getElementById("aboutLangLabel"),
+  updatesTitle: document.querySelector(".ed-update-head span"),
   btnCheckUpdate: document.getElementById("btnCheckUpdate"),
   updateStatusText: document.getElementById("updateStatusText"),
   updateNotes: document.getElementById("updateNotes"),
@@ -34,7 +40,6 @@ const els = {
   btnTheme: document.getElementById("btnTheme"),
   themeIconSun: document.getElementById("themeIconSun"),
   themeIconMoon: document.getElementById("themeIconMoon"),
-  btnShutdown: document.getElementById("btnShutdown"),
 
   urlInput: document.getElementById("urlInput"),
   btnPaste: document.getElementById("btnPaste"),
@@ -56,26 +61,146 @@ const els = {
   modeAudio: document.getElementById("modeAudio"),
   videoOptions: document.getElementById("videoOptions"),
   audioOptions: document.getElementById("audioOptions"),
+  lblVideoQuality: document.querySelector('label[for="videoQuality"]'),
+  lblVideoFormat: document.querySelector('label[for="videoFormat"]'),
+  lblAudioFormat: document.querySelector('label[for="audioFormat"]'),
+  lblAudioQuality: document.querySelector('label[for="audioQuality"]'),
   videoQuality: document.getElementById("videoQuality"),
   videoFormat: document.getElementById("videoFormat"),
   audioFormat: document.getElementById("audioFormat"),
   audioQuality: document.getElementById("audioQuality"),
   subsCheckWrap: document.getElementById("subsCheckWrap"),
 
+  folderLabel: document.querySelector(".ed-folder-label"),
   outputDir: document.getElementById("outputDir"),
   btnPickFolder: document.getElementById("btnPickFolder"),
+  advancedSummary: document.querySelector(".ed-advanced summary span"),
+  lblCookies: document.querySelector('label[for="cookiesBrowser"]'),
   cookiesBrowser: document.getElementById("cookiesBrowser"),
   chkPlaylist: document.getElementById("chkPlaylist"),
+  chkPlaylistText: document.querySelector("#chkPlaylist ~ span:last-child"),
   chkSubs: document.getElementById("chkSubs"),
+  chkSubsText: document.querySelector("#chkSubs ~ span:last-child"),
   btnDownload: document.getElementById("btnDownload"),
   btnDownloadText: document.getElementById("btnDownloadText"),
 
+  queueTitle: document.querySelector(".ed-queue-title h2"),
   queueCount: document.getElementById("queueCount"),
   jobsList: document.getElementById("jobsList"),
   btnClearHistory: document.getElementById("btnClearHistory"),
   toast: document.getElementById("toast"),
   toastText: document.getElementById("toastText")
 };
+
+function t(key, vars = {}) {
+  const dict = (window.MONODROP_I18N && window.MONODROP_I18N[state.lang]) || window.MONODROP_I18N.es;
+  let str = dict[key] || window.MONODROP_I18N.es[key] || key;
+  for (const [k, v] of Object.entries(vars)) {
+    str = str.replace(`{${k}}`, String(v));
+  }
+  return str;
+}
+
+function setOptionText(selectEl, value, text) {
+  const opt = selectEl && selectEl.querySelector(`option[value="${value}"]`);
+  if (opt) opt.textContent = text;
+}
+
+function applyLanguage(lang) {
+  const valid = window.MONODROP_I18N && window.MONODROP_I18N[lang] ? lang : "es";
+  state.lang = valid;
+  localStorage.setItem("monodrop_lang", valid);
+  document.documentElement.lang = valid;
+  if (els.langSelect) els.langSelect.value = valid;
+
+  els.subTitle.textContent = t("sub");
+  els.btnUpdateEngines.title = t("tipUpdateEngine");
+  els.btnOpenDownloads.title = t("tipOpenFolder");
+  els.btnAbout.title = t("tipAbout");
+  els.btnTheme.title = t("tipTheme");
+  els.langSelect.title = t("tipLang");
+
+  els.setupTitle.textContent = t("setupTitle");
+  if (!state.lastStatusData || !state.lastStatusData.setup.running) {
+    els.setupMessage.textContent = t("setupMsg");
+  }
+  els.btnInstallEngines.textContent = t("installBtn");
+
+  els.urlInput.placeholder = t("urlPlaceholder");
+  els.btnPaste.textContent = t("paste");
+  if (!els.btnInspect.disabled) els.inspectBtnText.textContent = t("analyze");
+
+  els.modeVideo.textContent = t("modeVideo");
+  els.modeAudio.textContent = t("modeAudio");
+
+  els.lblVideoQuality.textContent = t("quality");
+  els.lblVideoFormat.textContent = t("format");
+  els.lblAudioFormat.textContent = t("audioFormat");
+  els.lblAudioQuality.textContent = t("audioBitrate");
+
+  setOptionText(els.videoQuality, "best", t("bestAvailable"));
+  setOptionText(els.videoFormat, "mp4", t("optMp4"));
+  setOptionText(els.videoFormat, "mkv", t("optMkv"));
+  setOptionText(els.videoFormat, "webm", t("optWebm"));
+
+  setOptionText(els.audioFormat, "mp3", t("optMp3"));
+  setOptionText(els.audioFormat, "flac", t("optFlac"));
+  setOptionText(els.audioFormat, "wav", t("optWav"));
+  setOptionText(els.audioFormat, "opus", t("optOpus"));
+
+  setOptionText(els.audioQuality, "0", t("bestOriginal"));
+  setOptionText(els.audioQuality, "320K", t("opt320"));
+  setOptionText(els.audioQuality, "192K", t("opt192"));
+  setOptionText(els.audioQuality, "128K", t("opt128"));
+
+  els.folderLabel.textContent = t("dest");
+  els.btnPickFolder.textContent = t("change");
+  els.advancedSummary.textContent = t("advanced");
+  els.lblCookies.textContent = t("cookiesLabel");
+  setOptionText(els.cookiesBrowser, "none", t("noCookies"));
+  els.chkPlaylistText.textContent = t("playlistFull");
+  els.chkSubsText.textContent = t("subtitles");
+
+  if (!els.btnDownload.classList.contains("confirmed")) {
+    els.btnDownloadText.textContent = t("downloadNow");
+  }
+
+  els.queueTitle.textContent = t("downloads");
+  els.btnClearHistory.textContent = t("clear");
+
+  els.aboutDesc.textContent = t("aboutDesc");
+  els.aboutLangLabel.textContent = t("langLabel");
+  els.updatesTitle.textContent = t("updatesTitle");
+  if (!els.btnCheckUpdate.disabled) els.btnCheckUpdate.textContent = t("checkNow");
+  els.btnInstallUpdate.textContent = t("installUpdate");
+  els.btnOpenReleases.textContent = t("viewGithub");
+
+  if (state.aboutData) {
+    els.aboutVersion.textContent = `${t("versionPrefix")} ${state.aboutData.version}`;
+  }
+
+  if (latestUpdateInfo && latestUpdateInfo.updateAvailable) {
+    els.btnUpdateBadge.textContent = `${t("updatePill")} v${latestUpdateInfo.latestVersion}`;
+    els.updateStatusText.textContent = t("updateAvail", {
+      latest: latestUpdateInfo.latestVersion,
+      current: latestUpdateInfo.currentVersion
+    });
+  } else if (latestUpdateInfo && latestUpdateInfo.configured) {
+    els.updateStatusText.textContent = t("upToDate", { current: latestUpdateInfo.currentVersion });
+  } else {
+    els.updateStatusText.textContent = t("updateHint");
+  }
+
+  if (state.lastStatusData) renderStatusBadge(state.lastStatusData);
+
+  // Fuerza re-render de la cola para traducir estados y botones
+  state.lastJobsJson = "";
+  pollJobs();
+}
+
+els.langSelect.addEventListener("change", () => {
+  applyLanguage(els.langSelect.value);
+});
 
 // Modo Oscuro / Claro Editorial
 function applyTheme(theme) {
@@ -132,7 +257,7 @@ els.btnPaste.addEventListener("click", async () => {
       inspectCurrentUrl();
     }
   } catch {
-    showToast("Usa Ctrl+V para pegar");
+    showToast(t("toastPasteHint"));
   }
 });
 
@@ -157,14 +282,14 @@ els.btnInspect.addEventListener("click", inspectCurrentUrl);
 async function inspectCurrentUrl() {
   const url = els.urlInput.value.trim();
   if (!url) {
-    showInspectError("Pega primero un enlace valido.");
+    showInspectError(t("errEmptyUrl"));
     return;
   }
 
   hideInspectError();
   els.btnInspect.disabled = true;
   els.inspectSpinner.classList.remove("hidden");
-  els.inspectBtnText.textContent = "Analizando";
+  els.inspectBtnText.textContent = t("analyzing");
 
   try {
     const res = await api("/api/inspect", "POST", {
@@ -174,7 +299,7 @@ async function inspectCurrentUrl() {
     });
 
     if (!res.ok) {
-      showInspectError(res.error || "No se pudo analizar la URL.");
+      showInspectError(res.error || t("errInspect"));
       els.previewCard.classList.add("hidden");
       state.inspected = null;
       return;
@@ -211,11 +336,11 @@ async function inspectCurrentUrl() {
     populateQualities(info.qualities || []);
     els.previewCard.classList.remove("hidden");
   } catch {
-    showInspectError("Error de conexion con el servidor local.");
+    showInspectError(t("errServer"));
   } finally {
     els.btnInspect.disabled = false;
     els.inspectSpinner.classList.add("hidden");
-    els.inspectBtnText.textContent = "Analizar";
+    els.inspectBtnText.textContent = t("analyze");
   }
 }
 
@@ -223,7 +348,7 @@ function populateQualities(qualities) {
   els.videoQuality.innerHTML = "";
   const bestOpt = document.createElement("option");
   bestOpt.value = "best";
-  bestOpt.textContent = "Mejor disponible";
+  bestOpt.textContent = t("bestAvailable");
   els.videoQuality.appendChild(bestOpt);
 
   if (qualities.length > 0) {
@@ -240,7 +365,7 @@ function populateQualities(qualities) {
       ["1080", "1080p (Full HD)"],
       ["720", "720p (HD)"],
       ["480", "480p (SD)"],
-      ["360", "360p (Baja)"]
+      ["360", "360p"]
     ];
     for (const [val, label] of defaults) {
       const opt = document.createElement("option");
@@ -265,7 +390,7 @@ els.btnPickFolder.addEventListener("click", async () => {
   if (res.ok && res.path) {
     els.outputDir.value = res.path;
     localStorage.setItem("omnidl_output_dir", res.path);
-    showToast("Carpeta actualizada");
+    showToast(t("toastFolderUpdated"));
   }
 });
 
@@ -273,28 +398,24 @@ els.btnOpenDownloads.addEventListener("click", async () => {
   await api("/api/open-folder", "POST", { path: els.outputDir.value || state.defaultDir });
 });
 
-els.btnShutdown.addEventListener("click", async () => {
-  try { await api("/api/shutdown", "POST"); } catch { }
-});
-
 els.btnInstallEngines.addEventListener("click", async () => {
   els.btnInstallEngines.disabled = true;
   await api("/api/setup", "POST");
-  showToast("Instalando motores");
+  showToast(t("toastInstalling"));
   pollStatus();
 });
 
 els.btnUpdateEngines.addEventListener("click", async () => {
   els.btnUpdateEngines.disabled = true;
   await api("/api/update-ytdlp", "POST");
-  showToast("Actualizando yt-dlp");
+  showToast(t("toastUpdatingEngine"));
   pollStatus();
 });
 
 els.btnDownload.addEventListener("click", async () => {
   const url = els.urlInput.value.trim();
   if (!url) {
-    showInspectError("Ingresa un enlace antes de descargar.");
+    showInspectError(t("errEmptyDownloadUrl"));
     return;
   }
   hideInspectError();
@@ -319,19 +440,19 @@ els.btnDownload.addEventListener("click", async () => {
   try {
     const res = await api("/api/download", "POST", payload);
     if (!res.ok) {
-      showInspectError(res.error || "No se pudo iniciar la descarga.");
+      showInspectError(res.error || t("errDownloadStart"));
     } else {
       els.btnDownload.classList.add("confirmed");
-      els.btnDownloadText.textContent = "AGREGADO A LA COLA";
+      els.btnDownloadText.textContent = t("addedToQueue");
       setTimeout(() => {
         els.btnDownload.classList.remove("confirmed");
-        els.btnDownloadText.textContent = "DESCARGAR AHORA";
+        els.btnDownloadText.textContent = t("downloadNow");
       }, 1100);
-      showToast("Descarga iniciada");
+      showToast(t("toastDownloadStarted"));
       pollJobs();
     }
   } catch {
-    showInspectError("Error de comunicacion con el servidor local.");
+    showInspectError(t("errServer"));
   } finally {
     els.btnDownload.disabled = false;
   }
@@ -352,7 +473,7 @@ function escapeHtml(str) {
 }
 
 function renderJobs(jobs) {
-  const snapshot = JSON.stringify(jobs);
+  const snapshot = state.lang + "::" + JSON.stringify(jobs);
   if (snapshot === state.lastJobsJson) return;
   state.lastJobsJson = snapshot;
 
@@ -368,8 +489,8 @@ function renderJobs(jobs) {
     els.jobsList.innerHTML = `
       <div class="ed-empty">
         <div class="ed-empty-icon" aria-hidden="true">↓</div>
-        <p>SIN DESCARGAS ACTIVAS</p>
-        <span>Pega un enlace a la izquierda y pulsa Descargar.</span>
+        <p>${escapeHtml(t("emptyTitle"))}</p>
+        <span>${escapeHtml(t("emptySub"))}</span>
       </div>`;
     return;
   }
@@ -378,16 +499,16 @@ function renderJobs(jobs) {
     const pct = Math.max(0, Math.min(100, Number(job.Progress || 0)));
     const isAudio = job.Mode === "audio";
     const modeLabel = isAudio
-      ? `AUDIO · ${(job.Format || "mp3").toUpperCase()}`
-      : `${job.Quality === "best" ? "MEJOR" : job.Quality + "P"} · ${(job.Format || "mp4").toUpperCase()}`;
+      ? `${t("audioTag")} · ${(job.Format || "mp3").toUpperCase()}`
+      : `${job.Quality === "best" ? t("bestTag") : job.Quality + "P"} · ${(job.Format || "mp4").toUpperCase()}`;
 
-    let statusText = "EN COLA";
+    let statusText = t("statusQueued");
     let barClass = "active";
     if (job.Status === "downloading") statusText = `${pct.toFixed(1)}%`;
     else if (job.Status === "processing") statusText = "FFMPEG...";
-    else if (job.Status === "completed") { statusText = "COMPLETADO"; barClass = "done"; }
-    else if (job.Status === "cancelled") { statusText = "CANCELADO"; barClass = "error"; }
-    else if (job.Status === "error") { statusText = "ERROR"; barClass = "error"; }
+    else if (job.Status === "completed") { statusText = t("statusDone"); barClass = "done"; }
+    else if (job.Status === "cancelled") { statusText = t("statusCancelled"); barClass = "error"; }
+    else if (job.Status === "error") { statusText = t("statusError"); barClass = "error"; }
 
     const stats = [job.Size, job.Speed, job.Eta ? `ETA ${job.Eta}` : ""].filter(Boolean).join(" · ");
     const active = job.Status === "downloading" || job.Status === "processing" || job.Status === "queued";
@@ -408,8 +529,8 @@ function renderJobs(jobs) {
         </div>
         ${job.Error ? `<div class="ed-job-error">${escapeHtml(job.Error)}</div>` : ""}
         <div class="ed-job-actions">
-          ${active ? `<button class="ed-btn ed-btn-secondary ed-btn-sm" onclick="cancelJob('${job.Id}')">Cancelar</button>` : ""}
-          ${job.Status === "completed" ? `<button class="ed-btn ed-btn-primary ed-btn-sm" onclick="openJobFile('${encodeURIComponent(job.FilePath || job.OutputDir)}')">Ver archivo</button>` : ""}
+          ${active ? `<button class="ed-btn ed-btn-secondary ed-btn-sm" onclick="cancelJob('${job.Id}')">${escapeHtml(t("cancel"))}</button>` : ""}
+          ${job.Status === "completed" ? `<button class="ed-btn ed-btn-primary ed-btn-sm" onclick="openJobFile('${encodeURIComponent(job.FilePath || job.OutputDir)}')">${escapeHtml(t("showFile"))}</button>` : ""}
         </div>
       </div>
     `;
@@ -426,44 +547,51 @@ window.openJobFile = async (encodedPath) => {
   await api("/api/open-folder", "POST", { path });
 };
 
+function renderStatusBadge(res) {
+  if (res.ready && !res.setup.running) {
+    els.engineBadge.className = "ed-status ready";
+    els.engineBadgeText.textContent = t("enginesReady");
+    els.setupBanner.classList.add("hidden");
+    els.btnUpdateEngines.disabled = false;
+  } else if (res.setup.running) {
+    els.engineBadge.className = "ed-status checking";
+    els.engineBadgeText.textContent = t("installing");
+    els.setupBanner.classList.remove("hidden");
+    els.setupMessage.textContent = res.setup.message || t("setupMsg");
+    els.setupProgressWrap.classList.remove("hidden");
+    els.setupProgressBar.style.width = `${res.setup.progress || 10}%`;
+    els.btnInstallEngines.disabled = true;
+  } else {
+    els.engineBadge.className = "ed-status missing";
+    els.engineBadgeText.textContent = t("enginesMissing");
+    els.setupBanner.classList.remove("hidden");
+    els.btnInstallEngines.disabled = false;
+    els.btnUpdateEngines.disabled = false;
+    if (res.setup.status === "error") {
+      els.setupMessage.textContent = res.setup.message;
+    }
+  }
+}
+
 async function pollStatus() {
   try {
     const res = await api("/api/status");
     if (!res.ok) return;
 
+    state.lastStatusData = res;
     state.ready = res.ready;
     state.defaultDir = res.defaultDownloadDir;
     if (!els.outputDir.value) {
       els.outputDir.value = localStorage.getItem("omnidl_output_dir") || res.defaultDownloadDir;
     }
 
-    if (res.ready && !res.setup.running) {
-      els.engineBadge.className = "ed-status ready";
-      els.engineBadgeText.textContent = "MOTORES LISTOS";
-      els.setupBanner.classList.add("hidden");
-      els.btnUpdateEngines.disabled = false;
-    } else if (res.setup.running) {
-      els.engineBadge.className = "ed-status checking";
-      els.engineBadgeText.textContent = "INSTALANDO...";
-      els.setupBanner.classList.remove("hidden");
-      els.setupMessage.textContent = res.setup.message || "Descargando componentes...";
-      els.setupProgressWrap.classList.remove("hidden");
-      els.setupProgressBar.style.width = `${res.setup.progress || 10}%`;
-      els.btnInstallEngines.disabled = true;
+    renderStatusBadge(res);
+    if (res.setup.running) {
       setTimeout(pollStatus, 900);
-    } else {
-      els.engineBadge.className = "ed-status missing";
-      els.engineBadgeText.textContent = "FALTAN MOTORES";
-      els.setupBanner.classList.remove("hidden");
-      els.btnInstallEngines.disabled = false;
-      els.btnUpdateEngines.disabled = false;
-      if (res.setup.status === "error") {
-        els.setupMessage.textContent = res.setup.message;
-      }
     }
   } catch {
     els.engineBadge.className = "ed-status missing";
-    els.engineBadgeText.textContent = "SIN CONEXION";
+    els.engineBadgeText.textContent = t("offline");
   }
 }
 
@@ -474,10 +602,6 @@ async function pollJobs() {
   } catch { }
 }
 
-pollStatus();
-pollJobs();
-setInterval(pollJobs, 900);
-
 // Acerca de y sistema de actualizaciones
 let latestUpdateInfo = null;
 
@@ -485,10 +609,9 @@ async function loadAbout() {
   try {
     const res = await api("/api/about");
     if (!res.ok) return;
-    els.aboutVersion.textContent = `VERSION ${res.version}`;
-    els.aboutDesc.textContent = res.description;
-    els.aboutStack.textContent = res.stack;
-    els.aboutRepo.textContent = res.repoConfigured ? res.repo : "Pendiente de configurar";
+    state.aboutData = res;
+    els.aboutVersion.textContent = `${t("versionPrefix")} ${res.version}`;
+    els.aboutDesc.textContent = t("aboutDesc");
     if (res.releasesUrl) {
       els.btnOpenReleases.dataset.url = res.releasesUrl;
       els.btnOpenReleases.classList.remove("hidden");
@@ -499,13 +622,13 @@ async function loadAbout() {
 async function checkForUpdates(silent = false) {
   if (!silent) {
     els.btnCheckUpdate.disabled = true;
-    els.btnCheckUpdate.textContent = "Buscando...";
-    els.updateStatusText.textContent = "Consultando GitHub Releases...";
+    els.btnCheckUpdate.textContent = t("checkingUpdates");
+    els.updateStatusText.textContent = t("checkingGithub");
   }
   try {
     const res = await api("/api/check-update", "POST");
     if (!res.ok) {
-      if (!silent) els.updateStatusText.textContent = res.error || "No se pudo comprobar actualizaciones.";
+      if (!silent) els.updateStatusText.textContent = res.error || t("updateNetErr");
       return;
     }
 
@@ -517,8 +640,11 @@ async function checkForUpdates(silent = false) {
     latestUpdateInfo = res;
     if (res.updateAvailable) {
       els.btnUpdateBadge.classList.remove("hidden");
-      els.btnUpdateBadge.textContent = `ACTUALIZAR v${res.latestVersion}`;
-      els.updateStatusText.textContent = `Nueva version disponible: v${res.latestVersion} (actual: v${res.currentVersion}).`;
+      els.btnUpdateBadge.textContent = `${t("updatePill")} v${res.latestVersion}`;
+      els.updateStatusText.textContent = t("updateAvail", {
+        latest: res.latestVersion,
+        current: res.currentVersion
+      });
       if (res.releaseNotes) {
         els.updateNotes.textContent = res.releaseNotes;
         els.updateNotes.classList.remove("hidden");
@@ -535,15 +661,15 @@ async function checkForUpdates(silent = false) {
       els.btnInstallUpdate.classList.add("hidden");
       els.updateNotes.classList.add("hidden");
       if (!silent) {
-        els.updateStatusText.textContent = `Ya tienes la ultima version instalada (v${res.currentVersion}).`;
+        els.updateStatusText.textContent = t("upToDate", { current: res.currentVersion });
       }
     }
   } catch {
-    if (!silent) els.updateStatusText.textContent = "Error de red al comprobar actualizaciones.";
+    if (!silent) els.updateStatusText.textContent = t("updateNetErr");
   } finally {
     if (!silent) {
       els.btnCheckUpdate.disabled = false;
-      els.btnCheckUpdate.textContent = "Buscar ahora";
+      els.btnCheckUpdate.textContent = t("checkNow");
     }
   }
 }
@@ -577,24 +703,29 @@ els.btnOpenReleases.addEventListener("click", async () => {
 els.btnInstallUpdate.addEventListener("click", async () => {
   if (!latestUpdateInfo || !latestUpdateInfo.installerUrl) return;
   els.btnInstallUpdate.disabled = true;
-  els.btnInstallUpdate.textContent = "Descargando instalador...";
+  els.btnInstallUpdate.textContent = t("downloadingUpdate");
   try {
     const res = await api("/api/install-update", "POST", {
       installerUrl: latestUpdateInfo.installerUrl
     });
     if (!res.ok) {
-      els.updateStatusText.textContent = res.error || "No se pudo instalar la actualizacion.";
+      els.updateStatusText.textContent = res.error || t("updateNetErr");
       els.btnInstallUpdate.disabled = false;
-      els.btnInstallUpdate.textContent = "Descargar e instalar actualizacion";
+      els.btnInstallUpdate.textContent = t("installUpdate");
     } else {
-      els.updateStatusText.textContent = "Ejecutando el instalador de la nueva version...";
+      els.updateStatusText.textContent = t("runningUpdate");
     }
   } catch {
-    els.updateStatusText.textContent = "Error al descargar la actualizacion.";
+    els.updateStatusText.textContent = t("updateNetErr");
     els.btnInstallUpdate.disabled = false;
-    els.btnInstallUpdate.textContent = "Descargar e instalar actualizacion";
+    els.btnInstallUpdate.textContent = t("installUpdate");
   }
 });
 
+// Inicializar idioma guardado (por defecto Español)
+applyLanguage(localStorage.getItem("monodrop_lang") || "es");
+pollStatus();
+pollJobs();
+setInterval(pollJobs, 900);
 loadAbout();
 setTimeout(() => checkForUpdates(true), 2500);
