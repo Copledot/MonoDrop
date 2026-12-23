@@ -2,7 +2,7 @@
 ; Compilar con Inno Setup 6 (ISCC.exe) o ejecutando ..\build_installer.ps1
 
 #define MyAppName "MonoDrop"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.2.0"
 #define MyAppPublisher "MonoDrop"
 #define MyAppExeName "monodrop.exe"
 
@@ -17,6 +17,8 @@ AllowNoIcons=yes
 OutputDir=..\dist
 OutputBaseFilename=install
 SetupIconFile=..\assets\icon.ico
+WizardImageFile=..\assets\wizard_large.bmp
+WizardSmallImageFile=..\assets\wizard_small.bmp
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern

@@ -7,7 +7,10 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -134,6 +137,10 @@ pub struct SharedCore {
     pub jobs: Mutex<Vec<DownloadJob>>,
     pub job_stops: Mutex<HashMap<String, Arc<Notify>>>,
     stop_reasons: Mutex<HashMap<String, StopReason>>,
+    pub max_concurrent: AtomicUsize,
+    active_slots: AtomicUsize,
+    slot_notify: Notify,
+    pub notify_on_complete: AtomicBool,
     pub setup: Mutex<SetupState>,
     pub update: Mutex<UpdateInfo>,
     pub inspecting: Mutex<bool>,
@@ -177,11 +184,25 @@ impl SharedCore {
             jobs: Mutex::new(initial_jobs),
             job_stops: Mutex::new(HashMap::new()),
             stop_reasons: Mutex::new(HashMap::new()),
+            max_concurrent: AtomicUsize::new(2),
+            active_slots: AtomicUsize::new(0),
+            slot_notify: Notify::new(),
+            notify_on_complete: AtomicBool::new(true),
             setup: Mutex::new(SetupState::default()),
             update: Mutex::new(UpdateInfo::default()),
             inspecting: Mutex::new(false),
             inspect_result: Mutex::new(None),
         })
+    }
+
+    pub fn set_max_concurrent(&self, n: u8) {
+        self.max_concurrent
+            .store((n as usize).clamp(1, 3), Ordering::Relaxed);
+        self.slot_notify.notify_waiters();
+    }
+
+    pub fn set_notify_on_complete(&self, enabled: bool) {
+        self.notify_on_complete.store(enabled, Ordering::Relaxed);
     }
 
     pub fn persist_history(&self) {
@@ -647,7 +668,53 @@ pub fn resume_job(rt: &tokio::runtime::Handle, core: Arc<SharedCore>, job_id: &s
 }
 
 async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJob) {
+    // Esperar un cupo disponible según max_concurrent (1, 2 o 3)
+    let stop_notify = Arc::new(Notify::new());
+    core.job_stops
+        .lock()
+        .unwrap()
+        .insert(job_id.clone(), stop_notify.clone());
+
+    loop {
+        if core.stop_reasons.lock().unwrap().contains_key(&job_id) {
+            core.job_stops.lock().unwrap().remove(&job_id);
+            let reason = core.stop_reasons.lock().unwrap().remove(&job_id);
+            update_job(&core, &job_id, |j| {
+                j.status = match reason {
+                    Some(StopReason::Pause) => JobStatus::Paused,
+                    _ => JobStatus::Cancelled,
+                };
+            });
+            core.persist_history();
+            return;
+        }
+        let max_c = core.max_concurrent.load(Ordering::Relaxed).max(1);
+        let cur = core.active_slots.load(Ordering::Acquire);
+        if cur < max_c
+            && core
+                .active_slots
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            break;
+        }
+        tokio::select! {
+            _ = core.slot_notify.notified() => {},
+            _ = stop_notify.notified() => {},
+        }
+    }
+
+    struct SlotGuard(Arc<SharedCore>);
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            self.0.active_slots.fetch_sub(1, Ordering::AcqRel);
+            self.0.slot_notify.notify_one();
+        }
+    }
+    let _slot_guard = SlotGuard(core.clone());
+
     let Some(ytdlp) = core.ytdlp_path() else {
+        core.job_stops.lock().unwrap().remove(&job_id);
         update_job(&core, &job_id, |j| {
             j.status = JobStatus::Error;
             j.error = "yt-dlp no esta instalado.".into();
@@ -784,12 +851,6 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
         }
     };
 
-    let stop_notify = Arc::new(Notify::new());
-    core.job_stops
-        .lock()
-        .unwrap()
-        .insert(job_id.clone(), stop_notify.clone());
-
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -884,6 +945,7 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
     core.job_stops.lock().unwrap().remove(&job_id);
     let stop_reason = core.stop_reasons.lock().unwrap().remove(&job_id);
 
+    let mut completed_title: Option<String> = None;
     update_job(&core, &job_id, |j| match stop_reason {
         Some(StopReason::Pause) => {
             j.status = JobStatus::Paused;
@@ -901,6 +963,7 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
                 j.progress = 1.0;
                 j.speed.clear();
                 j.eta = "00:00".into();
+                completed_title = Some(j.title.clone());
             } else {
                 j.status = JobStatus::Error;
                 let cleaned = clean_error(&stderr_text);
@@ -913,6 +976,51 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
         }
     });
     core.persist_history();
+
+    if let Some(title) = completed_title {
+        if core.notify_on_complete.load(Ordering::Relaxed) {
+            send_completion_notification(&title);
+        }
+    }
+}
+
+fn send_completion_notification(title: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let safe = title
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+            .chars()
+            .take(120)
+            .collect::<String>();
+        let ps = format!(
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+             [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
+             $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+             $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">MonoDrop</text><text id=\"2\">{safe}</text></binding></visual></toast>'); \
+             $toast = New-Object Windows.UI.Notifications.ToastNotification $xml; \
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
+        );
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &ps,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+    }
 }
 
 fn update_job<F: FnOnce(&mut DownloadJob)>(core: &SharedCore, id: &str, f: F) {
@@ -972,9 +1080,18 @@ pub fn cancel_job(core: &SharedCore, id: &str) {
     core.persist_history();
 }
 
-pub fn clear_finished_jobs(core: &SharedCore) {
+pub fn remove_job(core: &SharedCore, id: &str) {
     {
         let mut jobs = core.jobs.lock().unwrap();
+        jobs.retain(|j| j.id != id);
+    }
+    core.persist_history();
+}
+
+pub fn clear_finished_jobs(core: &SharedCore) -> usize {
+    let removed = {
+        let mut jobs = core.jobs.lock().unwrap();
+        let before = jobs.len();
         jobs.retain(|j| {
             matches!(
                 j.status,
@@ -984,8 +1101,12 @@ pub fn clear_finished_jobs(core: &SharedCore) {
                     | JobStatus::Paused
             )
         });
+        before.saturating_sub(jobs.len())
+    };
+    if removed > 0 {
+        core.persist_history();
     }
-    core.persist_history();
+    removed
 }
 
 pub async fn check_github_update(core: Arc<SharedCore>) {
@@ -1127,6 +1248,53 @@ pub fn open_in_explorer(path: &str, fallback_dir: &Path) {
         };
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
+}
+
+pub fn open_file(path: &str) {
+    let target = PathBuf::from(path.trim());
+    if !target.is_file() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let clean = target.to_string_lossy().replace('/', "\\");
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(format!("\"{clean}\""))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(target).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+pub fn extract_urls_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        let candidate = if let Some(rest) = line.strip_prefix("URL=") {
+            rest.trim()
+        } else {
+            line
+        };
+        if (candidate.starts_with("http://") || candidate.starts_with("https://"))
+            && !out.iter().any(|u| u == candidate)
+        {
+            out.push(candidate.to_string());
+        }
+    }
+    out
+}
+
+pub fn extract_urls_from_dropped_file(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .map(|content| extract_urls_from_text(&content))
+        .unwrap_or_default()
 }
 
 pub fn open_url(url: &str) {
@@ -1284,5 +1452,18 @@ mod tests {
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].status, JobStatus::Paused);
         assert_eq!(reloaded[0].progress, 0.42);
+    }
+
+    #[test]
+    fn test_extract_urls_from_text_and_shortcut() {
+        let txt = "  https://youtu.be/abc  \nnot a url\nURL=https://www.tiktok.com/@a/video/1\nhttps://youtu.be/abc\n";
+        let urls = extract_urls_from_text(txt);
+        assert_eq!(
+            urls,
+            vec![
+                "https://youtu.be/abc".to_string(),
+                "https://www.tiktok.com/@a/video/1".to_string()
+            ]
+        );
     }
 }
