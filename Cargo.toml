@@ -1,8 +1,13 @@
 [package]
 name = "monodrop"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
-description = "MonoDrop — 100% Rust minimalist universal video & audio downloader"
+description = "Minimalist 100% Rust universal video & audio downloader powered by egui, yt-dlp, and FFmpeg"
+license = "MIT"
+repository = "https://github.com/Copledot/MonoDrop"
+readme = "README.md"
+keywords = ["downloader", "video", "audio", "yt-dlp", "egui"]
+categories = ["multimedia::video", "multimedia::audio", "gui"]
 
 [dependencies]
 arboard = "3"

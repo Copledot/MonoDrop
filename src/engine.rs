@@ -1,4 +1,5 @@
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -40,25 +41,44 @@ pub struct MediaInfo {
     pub thumb_rgba: Option<(usize, usize, Vec<u8>)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobStatus {
     Queued,
     Downloading,
     Processing,
+    Paused,
     Completed,
     Cancelled,
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadJob {
     pub id: String,
+    pub url: String,
     pub title: String,
     pub platform: String,
     pub is_audio: bool,
     pub quality: String,
     pub format: String,
+    pub audio_quality: String,
     pub output_dir: String,
+    #[serde(default)]
+    pub cookies_browser: String,
+    #[serde(default)]
+    pub allow_playlist: bool,
+    #[serde(default)]
+    pub embed_subs: bool,
+    #[serde(default)]
+    pub rate_limit: String,
+    #[serde(default = "default_fragments")]
+    pub concurrent_fragments: u8,
+    #[serde(default = "default_retries")]
+    pub retries: String,
+    #[serde(default)]
+    pub proxy: String,
+    #[serde(default = "default_true")]
+    pub embed_metadata: bool,
     pub status: JobStatus,
     pub progress: f32,
     pub speed: String,
@@ -66,6 +86,18 @@ pub struct DownloadJob {
     pub size: String,
     pub file_path: String,
     pub error: String,
+}
+
+fn default_fragments() -> u8 {
+    4
+}
+
+fn default_retries() -> String {
+    "5".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,13 +120,20 @@ pub struct UpdateInfo {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    Pause,
+    Cancel,
+}
+
 pub struct SharedCore {
     pub exe_bin_dir: PathBuf,
     pub user_bin_dir: PathBuf,
     pub default_download_dir: PathBuf,
+    pub history_path: PathBuf,
     pub jobs: Mutex<Vec<DownloadJob>>,
-    pub job_cancels: Mutex<HashMap<String, Arc<Notify>>>,
-    pub cancelled_ids: Mutex<HashMap<String, bool>>,
+    pub job_stops: Mutex<HashMap<String, Arc<Notify>>>,
+    stop_reasons: Mutex<HashMap<String, StopReason>>,
     pub setup: Mutex<SetupState>,
     pub update: Mutex<UpdateInfo>,
     pub inspecting: Mutex<bool>,
@@ -115,6 +154,9 @@ impl SharedCore {
         let user_bin_dir = local_dir.join("bin");
         let _ = fs::create_dir_all(&user_bin_dir);
 
+        let history_path = local_dir.join("history.json");
+        let initial_jobs = load_history_from(&history_path);
+
         let default_download_dir = dirs::download_dir()
             .map(|d| d.join("MonoDrop"))
             .unwrap_or_else(|| exe_dir.join("Downloads"));
@@ -131,14 +173,20 @@ impl SharedCore {
             exe_bin_dir,
             user_bin_dir,
             default_download_dir,
-            jobs: Mutex::new(Vec::new()),
-            job_cancels: Mutex::new(HashMap::new()),
-            cancelled_ids: Mutex::new(HashMap::new()),
+            history_path,
+            jobs: Mutex::new(initial_jobs),
+            job_stops: Mutex::new(HashMap::new()),
+            stop_reasons: Mutex::new(HashMap::new()),
             setup: Mutex::new(SetupState::default()),
             update: Mutex::new(UpdateInfo::default()),
             inspecting: Mutex::new(false),
             inspect_result: Mutex::new(None),
         })
+    }
+
+    pub fn persist_history(&self) {
+        let snapshot = self.jobs.lock().unwrap().clone();
+        save_history_to(&self.history_path, &snapshot);
     }
 
     pub fn resolve_binary(&self, name: &str) -> Option<PathBuf> {
@@ -169,6 +217,36 @@ impl SharedCore {
         self.ffmpeg_path()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(|| self.user_bin_dir.clone())
+    }
+}
+
+fn load_history_from(path: &Path) -> Vec<DownloadJob> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut jobs: Vec<DownloadJob> = serde_json::from_str(&text).unwrap_or_default();
+    // Si la app se cerró forzosamente durante una descarga, marcarla como Paused para poder reanudarla
+    for j in &mut jobs {
+        if matches!(
+            j.status,
+            JobStatus::Queued | JobStatus::Downloading | JobStatus::Processing
+        ) {
+            j.status = JobStatus::Paused;
+            j.speed.clear();
+            j.eta.clear();
+        }
+    }
+    jobs
+}
+
+fn save_history_to(path: &Path, jobs: &[DownloadJob]) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    // Limitar historial a los últimos 100 elementos para mantenerlo ágil
+    let trimmed = if jobs.len() > 100 { &jobs[..100] } else { jobs };
+    if let Ok(json) = serde_json::to_string_pretty(trimmed) {
+        let _ = fs::write(path, json);
     }
 }
 
@@ -286,9 +364,10 @@ pub async fn inspect_url_task(
     url: String,
     cookies_browser: String,
     allow_playlist: bool,
+    proxy: String,
 ) {
     *core.inspecting.lock().unwrap() = true;
-    let res = inspect_url_inner(&core, &url, &cookies_browser, allow_playlist).await;
+    let res = inspect_url_inner(&core, &url, &cookies_browser, allow_playlist, &proxy).await;
     *core.inspect_result.lock().unwrap() = Some(res);
     *core.inspecting.lock().unwrap() = false;
 }
@@ -298,6 +377,7 @@ async fn inspect_url_inner(
     url: &str,
     cookies_browser: &str,
     allow_playlist: bool,
+    proxy: &str,
 ) -> Result<MediaInfo, String> {
     let ytdlp = core
         .ytdlp_path()
@@ -318,6 +398,10 @@ async fn inspect_url_inner(
     if !cookies_browser.is_empty() && cookies_browser != "none" {
         args.push("--cookies-from-browser".into());
         args.push(cookies_browser.to_string());
+    }
+    if !proxy.trim().is_empty() {
+        args.push("--proxy".into());
+        args.push(proxy.trim().to_string());
     }
     args.push(url.to_string());
 
@@ -437,7 +521,6 @@ async fn inspect_url_inner(
         })
         .collect();
 
-    // Descargar y decodificar miniatura (opcional, no bloquea si falla)
     let thumb_rgba = if thumbnail_url.starts_with("http") {
         fetch_thumbnail(&thumbnail_url).await
     } else {
@@ -486,6 +569,11 @@ pub struct DownloadParams {
     pub cookies_browser: String,
     pub allow_playlist: bool,
     pub embed_subs: bool,
+    pub rate_limit: String,
+    pub concurrent_fragments: u8,
+    pub retries: String,
+    pub proxy: String,
+    pub embed_metadata: bool,
 }
 
 pub fn enqueue_download(
@@ -496,16 +584,26 @@ pub fn enqueue_download(
     let id = Uuid::new_v4().simple().to_string()[..10].to_string();
     let job = DownloadJob {
         id: id.clone(),
+        url: params.url.clone(),
         title: if params.title.trim().is_empty() {
             params.url.clone()
         } else {
             params.title.clone()
         },
-        platform: params.platform.clone(),
+        platform: params.platform,
         is_audio: params.is_audio,
-        quality: params.quality.clone(),
-        format: params.format.clone(),
-        output_dir: params.output_dir.clone(),
+        quality: params.quality,
+        format: params.format,
+        audio_quality: params.audio_quality,
+        output_dir: params.output_dir,
+        cookies_browser: params.cookies_browser,
+        allow_playlist: params.allow_playlist,
+        embed_subs: params.embed_subs,
+        rate_limit: params.rate_limit,
+        concurrent_fragments: params.concurrent_fragments.max(1),
+        retries: params.retries,
+        proxy: params.proxy,
+        embed_metadata: params.embed_metadata,
         status: JobStatus::Queued,
         progress: 0.0,
         speed: String::new(),
@@ -515,31 +613,60 @@ pub fn enqueue_download(
         error: String::new(),
     };
 
-    core.jobs.lock().unwrap().insert(0, job);
+    core.jobs.lock().unwrap().insert(0, job.clone());
+    core.persist_history();
 
     rt.spawn(async move {
-        execute_download(core, id, params).await;
+        execute_download(core, id, job).await;
     });
 }
 
-async fn execute_download(core: Arc<SharedCore>, job_id: String, params: DownloadParams) {
+pub fn resume_job(rt: &tokio::runtime::Handle, core: Arc<SharedCore>, job_id: &str) {
+    let job_opt = {
+        let mut jobs = core.jobs.lock().unwrap();
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
+            if matches!(j.status, JobStatus::Paused | JobStatus::Error) {
+                j.status = JobStatus::Queued;
+                j.error.clear();
+                Some(j.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(job) = job_opt {
+        core.persist_history();
+        let id = job.id.clone();
+        rt.spawn(async move {
+            execute_download(core, id, job).await;
+        });
+    }
+}
+
+async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJob) {
     let Some(ytdlp) = core.ytdlp_path() else {
         update_job(&core, &job_id, |j| {
             j.status = JobStatus::Error;
             j.error = "yt-dlp no esta instalado.".into();
         });
+        core.persist_history();
         return;
     };
 
-    let _ = fs::create_dir_all(&params.output_dir);
+    let _ = fs::create_dir_all(&job.output_dir);
     update_job(&core, &job_id, |j| j.status = JobStatus::Downloading);
+    core.persist_history();
 
-    let output_template = PathBuf::from(&params.output_dir)
+    let output_template = PathBuf::from(&job.output_dir)
         .join("%(title).180B [%(id)s].%(ext)s")
         .to_string_lossy()
         .to_string();
 
     let mut args = vec![
+        "--continue".to_string(),
         "--newline".to_string(),
         "--progress".to_string(),
         "--no-colors".to_string(),
@@ -547,37 +674,57 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, params: Downloa
         "utf-8".to_string(),
         "--ffmpeg-location".to_string(),
         core.ffmpeg_dir().to_string_lossy().to_string(),
+        "--concurrent-fragments".to_string(),
+        job.concurrent_fragments.max(1).to_string(),
+        "--retries".to_string(),
+        if job.retries.trim().is_empty() {
+            "5".to_string()
+        } else {
+            job.retries.trim().to_string()
+        },
         "-o".to_string(),
         output_template,
     ];
 
-    if params.allow_playlist {
+    if !job.rate_limit.trim().is_empty() && job.rate_limit != "unlimited" {
+        args.push("--limit-rate".into());
+        args.push(job.rate_limit.trim().to_string());
+    }
+
+    if !job.proxy.trim().is_empty() {
+        args.push("--proxy".into());
+        args.push(job.proxy.trim().to_string());
+    }
+
+    if job.allow_playlist {
         args.push("--yes-playlist".into());
     } else {
         args.push("--no-playlist".into());
     }
 
-    if !params.cookies_browser.is_empty() && params.cookies_browser != "none" {
+    if !job.cookies_browser.is_empty() && job.cookies_browser != "none" {
         args.push("--cookies-from-browser".into());
-        args.push(params.cookies_browser.clone());
+        args.push(job.cookies_browser.clone());
     }
 
-    if params.is_audio {
-        let fmt = params.format.as_str();
+    if job.is_audio {
+        let fmt = job.format.as_str();
         args.extend([
             "-x".into(),
             "--audio-format".into(),
             fmt.into(),
             "--audio-quality".into(),
-            params.audio_quality.clone(),
-            "--add-metadata".into(),
+            job.audio_quality.clone(),
         ]);
-        if matches!(fmt, "mp3" | "m4a" | "flac" | "opus") {
-            args.push("--embed-thumbnail".into());
+        if job.embed_metadata {
+            args.push("--add-metadata".into());
+            if matches!(fmt, "mp3" | "m4a" | "flac" | "opus") {
+                args.push("--embed-thumbnail".into());
+            }
         }
     } else {
-        let container = params.format.as_str();
-        let format_expr = if let Ok(max_h) = params.quality.parse::<u32>() {
+        let container = job.format.as_str();
+        let format_expr = if let Ok(max_h) = job.quality.parse::<u32>() {
             if container == "mp4" {
                 format!(
                     "bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={max_h}]+bestaudio/best[height<={max_h}]/best"
@@ -596,10 +743,12 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, params: Downloa
             format_expr,
             "--merge-output-format".into(),
             container.into(),
-            "--add-metadata".into(),
         ]);
+        if job.embed_metadata {
+            args.push("--add-metadata".into());
+        }
 
-        if params.embed_subs {
+        if job.embed_subs {
             args.extend([
                 "--write-subs".into(),
                 "--write-auto-subs".into(),
@@ -613,7 +762,7 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, params: Downloa
     args.extend([
         "--print".into(),
         "after_move:FINAL_FILE:%(filepath)s".into(),
-        params.url.clone(),
+        job.url.clone(),
     ]);
 
     let mut cmd = Command::new(&ytdlp);
@@ -630,15 +779,16 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, params: Downloa
                 j.status = JobStatus::Error;
                 j.error = format!("Error iniciando yt-dlp: {e}");
             });
+            core.persist_history();
             return;
         }
     };
 
-    let cancel_notify = Arc::new(Notify::new());
-    core.job_cancels
+    let stop_notify = Arc::new(Notify::new());
+    core.job_stops
         .lock()
         .unwrap()
-        .insert(job_id.clone(), cancel_notify.clone());
+        .insert(job_id.clone(), stop_notify.clone());
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -660,7 +810,9 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, params: Downloa
             while let Ok(Some(raw)) = lines.next_line().await {
                 let line = raw.trim();
                 if let Some(path) = line.strip_prefix("FINAL_FILE:") {
-                    update_job(&core_out, &jid_out, |j| j.file_path = path.trim().to_string());
+                    update_job(&core_out, &jid_out, |j| {
+                        j.file_path = path.trim().to_string()
+                    });
                     continue;
                 }
                 if let Some(caps) = progress_re.captures(line) {
@@ -721,7 +873,7 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, params: Downloa
 
     let status = tokio::select! {
         res = child.wait() => res,
-        _ = cancel_notify.notified() => {
+        _ = stop_notify.notified() => {
             let _ = child.kill().await;
             child.wait().await
         }
@@ -729,32 +881,38 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, params: Downloa
     let _ = out_task.await;
     let stderr_text = err_task.await.unwrap_or_default();
 
-    core.job_cancels.lock().unwrap().remove(&job_id);
-    let was_cancelled = core
-        .cancelled_ids
-        .lock()
-        .unwrap()
-        .remove(&job_id)
-        .unwrap_or(false);
+    core.job_stops.lock().unwrap().remove(&job_id);
+    let stop_reason = core.stop_reasons.lock().unwrap().remove(&job_id);
 
-    update_job(&core, &job_id, |j| {
-        if was_cancelled {
-            j.status = JobStatus::Cancelled;
-        } else if status.map(|s| s.success()).unwrap_or(false) {
-            j.status = JobStatus::Completed;
-            j.progress = 1.0;
+    update_job(&core, &job_id, |j| match stop_reason {
+        Some(StopReason::Pause) => {
+            j.status = JobStatus::Paused;
             j.speed.clear();
-            j.eta = "00:00".into();
-        } else {
-            j.status = JobStatus::Error;
-            let cleaned = clean_error(&stderr_text);
-            j.error = if cleaned.is_empty() {
-                "La descarga fallo.".into()
+            j.eta.clear();
+        }
+        Some(StopReason::Cancel) => {
+            j.status = JobStatus::Cancelled;
+            j.speed.clear();
+            j.eta.clear();
+        }
+        None => {
+            if status.map(|s| s.success()).unwrap_or(false) {
+                j.status = JobStatus::Completed;
+                j.progress = 1.0;
+                j.speed.clear();
+                j.eta = "00:00".into();
             } else {
-                cleaned
-            };
+                j.status = JobStatus::Error;
+                let cleaned = clean_error(&stderr_text);
+                j.error = if cleaned.is_empty() {
+                    "La descarga fallo.".into()
+                } else {
+                    cleaned
+                };
+            }
         }
     });
+    core.persist_history();
 }
 
 fn update_job<F: FnOnce(&mut DownloadJob)>(core: &SharedCore, id: &str, f: F) {
@@ -764,25 +922,70 @@ fn update_job<F: FnOnce(&mut DownloadJob)>(core: &SharedCore, id: &str, f: F) {
     }
 }
 
-pub fn cancel_job(core: &SharedCore, id: &str) {
-    core.cancelled_ids
+pub fn pause_job(core: &SharedCore, id: &str) {
+    core.stop_reasons
         .lock()
         .unwrap()
-        .insert(id.to_string(), true);
-    update_job(core, id, |j| j.status = JobStatus::Cancelled);
-    if let Some(notify) = core.job_cancels.lock().unwrap().get(id).cloned() {
+        .insert(id.to_string(), StopReason::Pause);
+    update_job(core, id, |j| {
+        j.status = JobStatus::Paused;
+        j.speed.clear();
+        j.eta.clear();
+    });
+    if let Some(notify) = core.job_stops.lock().unwrap().get(id).cloned() {
         notify.notify_one();
+    }
+    core.persist_history();
+}
+
+pub fn pause_all_active_jobs(core: &SharedCore) {
+    let active_ids: Vec<String> = {
+        let jobs = core.jobs.lock().unwrap();
+        jobs.iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    JobStatus::Queued | JobStatus::Downloading | JobStatus::Processing
+                )
+            })
+            .map(|j| j.id.clone())
+            .collect()
+    };
+    for id in active_ids {
+        pause_job(core, &id);
     }
 }
 
-pub fn clear_finished_jobs(core: &SharedCore) {
-    let mut jobs = core.jobs.lock().unwrap();
-    jobs.retain(|j| {
-        matches!(
-            j.status,
-            JobStatus::Queued | JobStatus::Downloading | JobStatus::Processing
-        )
+pub fn cancel_job(core: &SharedCore, id: &str) {
+    core.stop_reasons
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), StopReason::Cancel);
+    update_job(core, id, |j| {
+        j.status = JobStatus::Cancelled;
+        j.speed.clear();
+        j.eta.clear();
     });
+    if let Some(notify) = core.job_stops.lock().unwrap().get(id).cloned() {
+        notify.notify_one();
+    }
+    core.persist_history();
+}
+
+pub fn clear_finished_jobs(core: &SharedCore) {
+    {
+        let mut jobs = core.jobs.lock().unwrap();
+        jobs.retain(|j| {
+            matches!(
+                j.status,
+                JobStatus::Queued
+                    | JobStatus::Downloading
+                    | JobStatus::Processing
+                    | JobStatus::Paused
+            )
+        });
+    }
+    core.persist_history();
 }
 
 pub async fn check_github_update(core: Arc<SharedCore>) {
@@ -803,7 +1006,11 @@ pub async fn check_github_update(core: Arc<SharedCore>) {
             .build()
             .map_err(|e| e.to_string())?;
 
-        let resp = client.get(&api_url).send().await.map_err(|e| e.to_string())?;
+        let resp = client
+            .get(&api_url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("GitHub HTTP {}", resp.status()));
         }
@@ -879,9 +1086,11 @@ pub fn open_in_explorer(path: &str, fallback_dir: &Path) {
     };
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         if target.is_file() {
+            let clean = target.to_string_lossy().replace('/', "\\");
             let _ = std::process::Command::new("explorer.exe")
-                .arg(format!("/select,{}", target.to_string_lossy()))
+                .raw_arg(format!("/select,\"{clean}\""))
                 .spawn();
         } else {
             let dir = if target.is_dir() {
@@ -890,10 +1099,33 @@ pub fn open_in_explorer(path: &str, fallback_dir: &Path) {
                 let _ = fs::create_dir_all(fallback_dir);
                 fallback_dir.to_path_buf()
             };
+            let clean = dir.to_string_lossy().replace('/', "\\");
             let _ = std::process::Command::new("explorer.exe")
-                .arg(dir)
+                .raw_arg(format!("\"{clean}\""))
                 .spawn();
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let dir = if target.exists() {
+            target
+        } else {
+            let _ = fs::create_dir_all(fallback_dir);
+            fallback_dir.to_path_buf()
+        };
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = if target.is_file() {
+            target.parent().unwrap_or(fallback_dir).to_path_buf()
+        } else if target.is_dir() {
+            target
+        } else {
+            let _ = fs::create_dir_all(fallback_dir);
+            fallback_dir.to_path_buf()
+        };
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
 }
 
@@ -903,9 +1135,15 @@ pub fn open_url(url: &str) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(url)
-            .spawn();
+        let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }
 
@@ -975,4 +1213,76 @@ fn format_bytes(mut bytes: f64) -> String {
         idx += 1;
     }
     format!("{bytes:.1} {}", units[idx])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_newer_version() {
+        assert!(is_newer_version("2.1.0", "2.0.0"));
+        assert!(is_newer_version("2.0.1", "2.0.0"));
+        assert!(is_newer_version("10.0.0", "2.9.9"));
+        assert!(!is_newer_version("2.0.0", "2.0.0"));
+        assert!(!is_newer_version("1.9.9", "2.0.0"));
+    }
+
+    #[test]
+    fn test_clean_error_extracts_error_line() {
+        let raw = "WARNING: something\nERROR: Video unavailable\n";
+        assert_eq!(clean_error(raw), "Video unavailable");
+        assert_eq!(clean_error("WARNING: only warning"), "");
+    }
+
+    #[test]
+    fn test_format_duration() {
+        assert_eq!(format_duration(0.0), "");
+        assert_eq!(format_duration(65.0), "1:05");
+        assert_eq!(format_duration(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn test_format_bytes() {
+        assert_eq!(format_bytes(512.0), "512.0 B");
+        assert_eq!(format_bytes(1024.0), "1.0 KB");
+        assert_eq!(format_bytes(1024.0 * 1024.0 * 2.5), "2.5 MB");
+    }
+
+    #[test]
+    fn test_history_crash_recovery_marks_active_as_paused() {
+        let tmp = std::env::temp_dir().join(format!("monodrop_hist_{}.json", Uuid::new_v4()));
+        let sample = vec![DownloadJob {
+            id: "abc123".into(),
+            url: "https://example.com/video".into(),
+            title: "Test".into(),
+            platform: "Web".into(),
+            is_audio: false,
+            quality: "1080".into(),
+            format: "mp4".into(),
+            audio_quality: "0".into(),
+            output_dir: ".".into(),
+            cookies_browser: "none".into(),
+            allow_playlist: false,
+            embed_subs: false,
+            rate_limit: "unlimited".into(),
+            concurrent_fragments: 4,
+            retries: "5".into(),
+            proxy: String::new(),
+            embed_metadata: true,
+            status: JobStatus::Downloading,
+            progress: 0.42,
+            speed: "2.1MiB/s".into(),
+            eta: "00:10".into(),
+            size: "10MiB".into(),
+            file_path: String::new(),
+            error: String::new(),
+        }];
+        save_history_to(&tmp, &sample);
+        let reloaded = load_history_from(&tmp);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].status, JobStatus::Paused);
+        assert_eq!(reloaded[0].progress, 0.42);
+    }
 }

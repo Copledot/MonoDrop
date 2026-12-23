@@ -2,12 +2,21 @@
 /target/
 **/*.rs.bk
 
-# Installer output & local binaries
+# Environment & local logs
+.env
+.env.*
+*.log
+
+# Installer & packaging outputs
 /dist/
+/bundle/
 /bin/
 *.exe
 *.zip
 *.msi
+*.deb
+*.AppImage
+*.dmg
 
 # OS / Editor files
 .DS_Store
