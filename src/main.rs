@@ -206,15 +206,15 @@ struct Palette {
 impl Palette {
     fn dark() -> Self {
         Self {
-            bg: Color32::from_rgb(10, 10, 10),
-            panel: Color32::from_rgb(16, 16, 16),
-            panel_alt: Color32::from_rgb(22, 22, 22),
-            ink: Color32::from_rgb(245, 245, 242),
-            muted: Color32::from_rgb(154, 154, 148),
-            border: Color32::from_rgb(42, 42, 40),
-            border_strong: Color32::from_rgb(74, 74, 70),
-            inv_bg: Color32::from_rgb(245, 245, 242),
-            inv_ink: Color32::from_rgb(10, 10, 10),
+            bg: Color32::from_rgb(12, 12, 14),
+            panel: Color32::from_rgb(20, 20, 23),
+            panel_alt: Color32::from_rgb(28, 28, 32),
+            ink: Color32::from_rgb(246, 246, 244),
+            muted: Color32::from_rgb(152, 152, 158),
+            border: Color32::from_rgb(44, 44, 50),
+            border_strong: Color32::from_rgb(76, 76, 84),
+            inv_bg: Color32::from_rgb(246, 246, 244),
+            inv_ink: Color32::from_rgb(12, 12, 14),
             ok: Color32::from_rgb(74, 222, 128),
             err: Color32::from_rgb(248, 113, 113),
         }
@@ -222,15 +222,15 @@ impl Palette {
 
     fn light() -> Self {
         Self {
-            bg: Color32::from_rgb(247, 246, 242),
+            bg: Color32::from_rgb(245, 245, 243),
             panel: Color32::from_rgb(255, 255, 255),
-            panel_alt: Color32::from_rgb(239, 238, 233),
-            ink: Color32::from_rgb(17, 17, 17),
-            muted: Color32::from_rgb(90, 89, 85),
-            border: Color32::from_rgb(216, 214, 206),
-            border_strong: Color32::from_rgb(17, 17, 17),
-            inv_bg: Color32::from_rgb(17, 17, 17),
-            inv_ink: Color32::from_rgb(247, 246, 242),
+            panel_alt: Color32::from_rgb(240, 240, 236),
+            ink: Color32::from_rgb(18, 18, 20),
+            muted: Color32::from_rgb(98, 98, 102),
+            border: Color32::from_rgb(224, 224, 218),
+            border_strong: Color32::from_rgb(160, 160, 156),
+            inv_bg: Color32::from_rgb(18, 18, 20),
+            inv_ink: Color32::from_rgb(250, 250, 248),
             ok: Color32::from_rgb(21, 128, 61),
             err: Color32::from_rgb(185, 28, 28),
         }
@@ -273,6 +273,7 @@ struct MonoDropApp {
     url_input: String,
     batch_mode: bool,
     is_audio: bool,
+    video_no_audio: bool,
     video_quality: String,
     video_format: String,
     audio_format: String,
@@ -338,6 +339,7 @@ impl MonoDropApp {
             url_input: String::new(),
             batch_mode: false,
             is_audio: false,
+            video_no_audio: false,
             video_quality: "best".into(),
             video_format: "mp4".into(),
             audio_format: "mp3".into(),
@@ -475,6 +477,7 @@ impl MonoDropApp {
                 title,
                 platform,
                 is_audio: self.is_audio,
+                video_no_audio: !self.is_audio && self.video_no_audio,
                 quality: if self.is_audio {
                     "best".into()
                 } else {
@@ -516,25 +519,26 @@ impl MonoDropApp {
         visuals.faint_bg_color = p.panel_alt;
         visuals.override_text_color = None;
         visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
-        visuals.window_rounding = Rounding::same(2.0);
+        visuals.window_rounding = Rounding::same(16.0);
         visuals.widgets.noninteractive.bg_fill = p.panel;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.ink);
-        visuals.widgets.noninteractive.rounding = Rounding::same(2.0);
+        visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
         visuals.widgets.inactive.bg_fill = p.panel_alt;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.ink);
-        visuals.widgets.inactive.rounding = Rounding::same(2.0);
+        visuals.widgets.inactive.rounding = Rounding::same(8.0);
         visuals.widgets.hovered.bg_fill = p.panel;
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.ink);
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.ink);
-        visuals.widgets.hovered.rounding = Rounding::same(2.0);
+        visuals.widgets.hovered.rounding = Rounding::same(8.0);
         visuals.widgets.active.bg_fill = p.inv_bg;
         visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.inv_ink);
-        visuals.widgets.active.rounding = Rounding::same(2.0);
+        visuals.widgets.active.rounding = Rounding::same(8.0);
         visuals.widgets.open.bg_fill = p.panel_alt;
         visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.ink);
         visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.ink);
+        visuals.widgets.open.rounding = Rounding::same(8.0);
         visuals.selection.bg_fill = if self.settings.dark_mode {
             Color32::from_rgb(76, 76, 72)
         } else {
@@ -710,13 +714,18 @@ impl eframe::App for MonoDropApp {
         // Atajos de teclado globales (Ctrl+Enter, Ctrl+,, Ctrl+L, Ctrl+V)
         if !self.show_exit_confirm {
             let wants_kb = ctx.wants_keyboard_input();
-            let (cmd_enter, cmd_comma, cmd_l, cmd_v) = ctx.input(|i| {
+            let (cmd_enter, cmd_comma, cmd_l, cmd_v, paste_event) = ctx.input(|i| {
                 let m = i.modifiers.command;
+                let pasted = i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Paste(s) => Some(s.clone()),
+                    _ => None,
+                });
                 (
                     m && i.key_pressed(egui::Key::Enter),
                     m && i.key_pressed(egui::Key::Comma),
                     m && i.key_pressed(egui::Key::L),
                     m && i.key_pressed(egui::Key::V),
+                    pasted,
                 )
             });
             if cmd_comma {
@@ -736,13 +745,16 @@ impl eframe::App for MonoDropApp {
                 } else {
                     self.show_toast(t.toast_nothing_to_clear);
                 }
-            } else if cmd_v && !self.show_settings && !wants_kb {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if let Ok(text) = cb.get_text() {
-                        let urls = extract_urls_from_text(&text);
-                        if !urls.is_empty() {
-                            self.handle_pasted_or_dropped_urls(urls);
-                        }
+            } else if !self.show_settings && !wants_kb && (paste_event.is_some() || cmd_v) {
+                let text_opt = paste_event.or_else(|| {
+                    arboard::Clipboard::new()
+                        .ok()
+                        .and_then(|mut cb| cb.get_text().ok())
+                });
+                if let Some(text) = text_opt {
+                    let urls = extract_urls_from_text(&text);
+                    if !urls.is_empty() {
+                        self.handle_pasted_or_dropped_urls(urls);
                     }
                 }
             }
@@ -921,7 +933,7 @@ impl eframe::App for MonoDropApp {
                             )
                             .fill(p.ok)
                             .stroke(Stroke::new(1.0_f32, p.ok))
-                            .rounding(Rounding::same(2.0));
+                            .rounding(Rounding::same(8.0));
                             if ui.add_sized([0.0, 30.0], btn).clicked() {
                                 if !self.cjk_fonts_loaded {
                                     configure_fonts(ctx, true);
@@ -962,7 +974,8 @@ impl eframe::App for MonoDropApp {
                     egui::Frame::none()
                         .fill(p.panel)
                         .stroke(Stroke::new(1.0_f32, p.border_strong))
-                        .inner_margin(Margin::same(10.0))
+                        .rounding(Rounding::same(14.0))
+                        .inner_margin(Margin::same(12.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
@@ -1026,6 +1039,7 @@ impl eframe::App for MonoDropApp {
                     egui::Frame::none()
                         .fill(p.panel)
                         .stroke(Stroke::new(1.0_f32, p.border))
+                        .rounding(Rounding::same(14.0))
                         .inner_margin(Margin::same(13.0))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1217,7 +1231,7 @@ impl eframe::App for MonoDropApp {
                                                     } else {
                                                         secondary_btn(&preset.name, p, 10.0)
                                                     };
-                                                    let resp = ui.add_sized([0.0, 23.0], btn);
+                                                    let resp = ui.add_sized([0.0, 24.0], btn);
                                                     if resp.clicked() {
                                                         if active_preset {
                                                             reset_preset = true;
@@ -1231,7 +1245,7 @@ impl eframe::App for MonoDropApp {
                                                 }
                                                 if ui
                                                     .add_sized(
-                                                        [24.0, 23.0],
+                                                        [24.0, 24.0],
                                                         secondary_btn("+", p, 10.5),
                                                     )
                                                     .clicked()
@@ -1266,7 +1280,8 @@ impl eframe::App for MonoDropApp {
                                             egui::Frame::none()
                                                 .fill(p.panel_alt)
                                                 .stroke(Stroke::new(1.0_f32, p.err))
-                                                .inner_margin(Margin::symmetric(8.0, 6.0))
+                                                .rounding(Rounding::same(8.0))
+                                                .inner_margin(Margin::symmetric(10.0, 7.0))
                                                 .show(ui, |ui| {
                                                     ui.label(
                                                         RichText::new(err).size(11.5).color(p.err),
@@ -1290,7 +1305,8 @@ impl eframe::App for MonoDropApp {
                                             egui::Frame::none()
                                                 .fill(p.panel_alt)
                                                 .stroke(Stroke::new(1.0_f32, p.border))
-                                                .inner_margin(Margin::same(7.0))
+                                                .rounding(Rounding::same(12.0))
+                                                .inner_margin(Margin::same(8.0))
                                                 .show(ui, |ui| {
                                                     ui.set_opacity(appear);
                                                     ui.horizontal(|ui| {
@@ -1473,6 +1489,11 @@ impl eframe::App for MonoDropApp {
                                             }
                                         });
 
+                                        if !self.is_audio {
+                                            ui.add_space(6.0);
+                                            ui.checkbox(&mut self.video_no_audio, t.mute_video);
+                                        }
+
                                         ui.add_space(10.0);
 
                                         // Carpeta de destino (alineada exacta a full_w y misma altura que CAMBIAR)
@@ -1486,6 +1507,7 @@ impl eframe::App for MonoDropApp {
                                                 egui::Frame::none()
                                                     .fill(p.panel_alt)
                                                     .stroke(Stroke::new(1.0_f32, p.border))
+                                                    .rounding(Rounding::same(10.0))
                                                     .inner_margin(Margin::symmetric(8.0, 0.0))
                                                     .show(ui, |ui| {
                                                         ui.set_width(dest_outer_w - 16.0);
@@ -1554,6 +1576,7 @@ impl eframe::App for MonoDropApp {
                                                 1.0_f32,
                                                 lerp_color(p.border, p.border_strong, adv_t),
                                             ))
+                                            .rounding(Rounding::same(10.0))
                                             .inner_margin(Margin::symmetric(10.0, 8.0))
                                             .show(ui, |ui| {
                                                 ui.set_width(adv_inner_w);
@@ -1694,10 +1717,10 @@ impl eframe::App for MonoDropApp {
                                             -hover_t
                                         };
                                         let draw_rect = dl_rect.translate(Vec2::new(0.0, lift));
-                                        ui.painter().rect_filled(draw_rect, 2.0, btn_fill);
+                                        ui.painter().rect_filled(draw_rect, 10.0, btn_fill);
                                         ui.painter().rect_stroke(
                                             draw_rect,
-                                            2.0,
+                                            10.0,
                                             Stroke::new(1.0_f32, btn_fill),
                                         );
                                         let arrow_offset = hover_t * 2.0;
@@ -1737,8 +1760,9 @@ impl eframe::App for MonoDropApp {
 
                     // --- PANEL DERECHO: COLA DE DESCARGAS ---
                     egui::Frame::none()
-                        .fill(p.bg)
+                        .fill(p.panel)
                         .stroke(Stroke::new(1.0_f32, p.border))
+                        .rounding(Rounding::same(14.0))
                         .inner_margin(Margin::same(13.0))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1748,77 +1772,113 @@ impl eframe::App for MonoDropApp {
                                 ui.set_min_height(inner_h);
                                 ui.set_max_height(inner_h);
 
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(t.downloads)
-                                            .family(FontFamily::Monospace)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(p.ink),
-                                    );
-                                    solid_tag(ui, p, &format!("{:02}", jobs.len()));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let font = egui::FontId::new(10.5, FontFamily::Monospace);
-                                        let flash_t = ui.ctx().animate_value_with_time(
-                                            Id::new("clear_flash_anim"),
-                                            if self.clear_flash_until.is_some() {
-                                                1.0_f32
-                                            } else {
-                                                0.0_f32
-                                            },
-                                            0.18,
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(right_content_w, 26.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(t.downloads)
+                                                .family(FontFamily::Monospace)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(p.ink),
                                         );
-                                        let g = ui.painter().layout_no_wrap(
-                                            t.clear.to_string(),
-                                            font.clone(),
-                                            p.ink,
+                                        let count_txt = format!("{:02}", jobs.len());
+                                        let count_font =
+                                            egui::FontId::new(10.5, FontFamily::Monospace);
+                                        let count_g = ui.painter().layout_no_wrap(
+                                            count_txt.clone(),
+                                            count_font.clone(),
+                                            p.inv_ink,
                                         );
-                                        let btn_sz = Vec2::new(g.size().x + 14.0, 24.0);
-                                        let (c_rect, c_resp) =
-                                            ui.allocate_exact_size(btn_sz, Sense::click());
-                                        let hov_t = ui.ctx().animate_value_with_time(
-                                            Id::new("clear_hov_anim"),
-                                            if c_resp.hovered() { 1.0_f32 } else { 0.0_f32 },
-                                            0.14,
+                                        let (badge_r, _) = ui.allocate_exact_size(
+                                            Vec2::new((count_g.size().x + 12.0).max(26.0), 20.0),
+                                            Sense::hover(),
                                         );
-                                        let dy = if c_resp.is_pointer_button_down_on() {
-                                            1.0
-                                        } else {
-                                            0.0
-                                        };
-                                        let r = c_rect.translate(Vec2::new(0.0, dy));
-                                        let base_bg = lerp_color(p.panel, p.inv_bg, hov_t);
-                                        let bg = lerp_color(base_bg, p.ok, flash_t);
-                                        let base_fg = lerp_color(p.muted, p.inv_ink, hov_t);
-                                        let fg = lerp_color(
-                                            base_fg,
-                                            Color32::from_rgb(5, 46, 22),
-                                            flash_t,
-                                        );
-                                        let base_bd = lerp_color(p.border, p.inv_bg, hov_t);
-                                        let bd = lerp_color(base_bd, p.ok, flash_t);
-                                        ui.painter().rect_filled(r, 2.0, bg);
-                                        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0_f32, bd));
+                                        ui.painter().rect_filled(badge_r, 6.0, p.inv_bg);
                                         ui.painter().text(
-                                            r.center(),
+                                            badge_r.center(),
                                             egui::Align2::CENTER_CENTER,
-                                            t.clear,
-                                            font,
-                                            fg,
+                                            count_txt,
+                                            count_font,
+                                            p.inv_ink,
                                         );
-                                        if c_resp.clicked() {
-                                            let removed = clear_finished_jobs(&self.core);
-                                            if removed > 0 {
-                                                self.clear_flash_until = Some(
-                                                    Instant::now() + Duration::from_millis(650),
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let font =
+                                                    egui::FontId::new(10.5, FontFamily::Monospace);
+                                                let flash_t = ui.ctx().animate_value_with_time(
+                                                    Id::new("clear_flash_anim"),
+                                                    if self.clear_flash_until.is_some() {
+                                                        1.0_f32
+                                                    } else {
+                                                        0.0_f32
+                                                    },
+                                                    0.18,
                                                 );
-                                                self.show_toast(t.toast_cleared);
-                                            } else {
-                                                self.show_toast(t.toast_nothing_to_clear);
-                                            }
-                                        }
-                                    });
-                                });
+                                                let g = ui.painter().layout_no_wrap(
+                                                    t.clear.to_string(),
+                                                    font.clone(),
+                                                    p.ink,
+                                                );
+                                                let btn_sz = Vec2::new(g.size().x + 16.0, 24.0);
+                                                let (c_rect, c_resp) =
+                                                    ui.allocate_exact_size(btn_sz, Sense::click());
+                                                let hov_t = ui.ctx().animate_value_with_time(
+                                                    Id::new("clear_hov_anim"),
+                                                    if c_resp.hovered() {
+                                                        1.0_f32
+                                                    } else {
+                                                        0.0_f32
+                                                    },
+                                                    0.14,
+                                                );
+                                                let dy = if c_resp.is_pointer_button_down_on() {
+                                                    1.0
+                                                } else {
+                                                    0.0
+                                                };
+                                                let r = c_rect.translate(Vec2::new(0.0, dy));
+                                                let base_bg = lerp_color(p.panel, p.inv_bg, hov_t);
+                                                let bg = lerp_color(base_bg, p.ok, flash_t);
+                                                let base_fg = lerp_color(p.muted, p.inv_ink, hov_t);
+                                                let fg = lerp_color(
+                                                    base_fg,
+                                                    Color32::from_rgb(5, 46, 22),
+                                                    flash_t,
+                                                );
+                                                let base_bd = lerp_color(p.border, p.inv_bg, hov_t);
+                                                let bd = lerp_color(base_bd, p.ok, flash_t);
+                                                ui.painter().rect_filled(r, 6.0, bg);
+                                                ui.painter().rect_stroke(
+                                                    r,
+                                                    6.0,
+                                                    Stroke::new(1.0_f32, bd),
+                                                );
+                                                ui.painter().text(
+                                                    r.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    t.clear,
+                                                    font,
+                                                    fg,
+                                                );
+                                                if c_resp.clicked() {
+                                                    let removed = clear_finished_jobs(&self.core);
+                                                    if removed > 0 {
+                                                        self.clear_flash_until = Some(
+                                                            Instant::now()
+                                                                + Duration::from_millis(650),
+                                                        );
+                                                        self.show_toast(t.toast_cleared);
+                                                    } else {
+                                                        self.show_toast(t.toast_nothing_to_clear);
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
 
                                 ui.add_space(5.0);
                                 let line_r = Rect::from_min_size(
@@ -1842,7 +1902,7 @@ impl eframe::App for MonoDropApp {
                                         } else {
                                             secondary_btn(lbl, p, 9.5)
                                         };
-                                        if ui.add_sized([0.0, 22.0], btn).clicked() {
+                                        if ui.add_sized([0.0, 24.0], btn).clicked() {
                                             self.job_filter = f;
                                         }
                                     }
@@ -1870,10 +1930,11 @@ impl eframe::App for MonoDropApp {
                                     ui.vertical_centered(|ui| {
                                         ui.add_space((ui.available_height() * 0.26).max(20.0));
                                         let (box_rect, _) = ui
-                                            .allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                                            .allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                                        ui.painter().rect_filled(box_rect, 12.0, p.panel_alt);
                                         ui.painter().rect_stroke(
                                             box_rect,
-                                            2.0,
+                                            12.0,
                                             Stroke::new(1.0_f32, p.border),
                                         );
                                         ui.painter().text(
@@ -1909,9 +1970,10 @@ impl eframe::App for MonoDropApp {
                                                         | JobStatus::Processing
                                                 );
                                                 egui::Frame::none()
-                                                    .fill(p.panel)
+                                                    .fill(p.panel_alt)
                                                     .stroke(Stroke::new(1.0_f32, p.border))
-                                                    .inner_margin(Margin::same(9.0))
+                                                    .rounding(Rounding::same(12.0))
+                                                    .inner_margin(Margin::same(10.0))
                                                     .show(ui, |ui| {
                                                         ui.set_width(ui.available_width());
                                                         ui.horizontal(|ui| {
@@ -1974,10 +2036,14 @@ impl eframe::App for MonoDropApp {
                                                                 } else {
                                                                     format!("{}P", job.quality)
                                                                 };
-                                                                format!(
+                                                                let mut b = format!(
                                                                     "{q} · {}",
                                                                     job.format.to_uppercase()
-                                                                )
+                                                                );
+                                                                if job.video_no_audio {
+                                                                    b.push_str(" · MUTE");
+                                                                }
+                                                                b
                                                             };
                                                             solid_tag(ui, p, &badge);
                                                             if !job.platform.is_empty() {
@@ -2228,6 +2294,13 @@ impl eframe::App for MonoDropApp {
                     egui::Frame::none()
                         .fill(p.panel)
                         .stroke(Stroke::new(1.0_f32, p.border_strong))
+                        .rounding(Rounding::same(16.0))
+                        .shadow(egui::Shadow {
+                            offset: Vec2::new(0.0, 12.0),
+                            blur: 28.0,
+                            spread: 0.0,
+                            color: Color32::from_black_alpha(90),
+                        })
                         .inner_margin(Margin::same(16.0)),
                 )
                 .show(ctx, |ui| {
@@ -2276,6 +2349,7 @@ impl eframe::App for MonoDropApp {
                             egui::Frame::none()
                                 .fill(p.panel_alt)
                                 .stroke(Stroke::new(1.0_f32, p.border))
+                                .rounding(Rounding::same(12.0))
                                 .inner_margin(Margin::symmetric(10.0, 7.0))
                                 .show(ui, |ui| {
                                     ui.allocate_ui_with_layout(
@@ -2331,6 +2405,7 @@ impl eframe::App for MonoDropApp {
                             egui::Frame::none()
                                 .fill(p.panel_alt)
                                 .stroke(Stroke::new(1.0_f32, p.border))
+                                .rounding(Rounding::same(12.0))
                                 .inner_margin(Margin::same(10.0))
                                 .show(ui, |ui| {
                                     let inner_w = modal_w - 22.0;
@@ -2527,6 +2602,7 @@ impl eframe::App for MonoDropApp {
                             egui::Frame::none()
                                 .fill(p.panel_alt)
                                 .stroke(Stroke::new(1.0_f32, p.border))
+                                .rounding(Rounding::same(12.0))
                                 .inner_margin(Margin::same(10.0))
                                 .show(ui, |ui| {
                                     ui.set_width(modal_w - 22.0);
@@ -2546,10 +2622,13 @@ impl eframe::App for MonoDropApp {
                                                     t.check_now
                                                 };
                                                 if ui
-                                                    .add_enabled(
-                                                        !update_state.checking,
-                                                        secondary_btn(lbl, p, 9.5),
-                                                    )
+                                                    .add_enabled_ui(!update_state.checking, |ui| {
+                                                        ui.add_sized(
+                                                            [0.0, 26.0],
+                                                            secondary_btn(lbl, p, 10.0),
+                                                        )
+                                                    })
+                                                    .inner
                                                     .clicked()
                                                 {
                                                     let core = self.core.clone();
@@ -2579,17 +2658,26 @@ impl eframe::App for MonoDropApp {
                                     if update_state.update_available
                                         && !update_state.release_notes.is_empty()
                                     {
-                                        ui.add_space(4.0);
-                                        egui::ScrollArea::vertical().max_height(46.0).show(
-                                            ui,
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(&update_state.release_notes)
-                                                        .size(9.5)
-                                                        .color(p.ink),
-                                                );
-                                            },
-                                        );
+                                        let summary =
+                                            summarize_release_notes(&update_state.release_notes);
+                                        if !summary.is_empty() {
+                                            ui.add_space(6.0);
+                                            egui::Frame::none()
+                                                .fill(p.panel)
+                                                .stroke(Stroke::new(1.0_f32, p.border))
+                                                .rounding(Rounding::same(8.0))
+                                                .inner_margin(Margin::symmetric(10.0, 7.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_width((modal_w - 44.0).max(160.0));
+                                                    for item in summary {
+                                                        ui.label(
+                                                            RichText::new(format!("• {item}"))
+                                                                .size(11.0)
+                                                                .color(p.ink),
+                                                        );
+                                                    }
+                                                });
+                                        }
                                     }
 
                                     ui.add_space(6.0);
@@ -2597,12 +2685,21 @@ impl eframe::App for MonoDropApp {
                                         if update_state.update_available
                                             && !update_state.installer_url.is_empty()
                                             && ui
-                                                .add(primary_btn(t.install_update, p, 10.5))
+                                                .add_sized(
+                                                    [0.0, 26.0],
+                                                    primary_btn(t.install_update, p, 10.0),
+                                                )
                                                 .clicked()
                                         {
                                             open_url(&update_state.installer_url);
                                         }
-                                        if ui.add(secondary_btn(t.view_github, p, 10.5)).clicked() {
+                                        if ui
+                                            .add_sized(
+                                                [0.0, 26.0],
+                                                secondary_btn(t.view_github, p, 10.0),
+                                            )
+                                            .clicked()
+                                        {
                                             let url = if !update_state.release_url.is_empty() {
                                                 update_state.release_url.clone()
                                             } else {
@@ -2659,6 +2756,13 @@ impl eframe::App for MonoDropApp {
                     egui::Frame::none()
                         .fill(p.panel)
                         .stroke(Stroke::new(1.0_f32, p.border_strong))
+                        .rounding(Rounding::same(16.0))
+                        .shadow(egui::Shadow {
+                            offset: Vec2::new(0.0, 12.0),
+                            blur: 28.0,
+                            spread: 0.0,
+                            color: Color32::from_black_alpha(90),
+                        })
                         .inner_margin(Margin::same(16.0)),
                 )
                 .show(ctx, |ui| {
@@ -2696,7 +2800,7 @@ impl eframe::App for MonoDropApp {
                         .rect_filled(screen, 0.0, Color32::from_black_alpha(190));
                     let inner = screen.shrink(28.0);
                     ui.painter()
-                        .rect_stroke(inner, 4.0, Stroke::new(2.0_f32, p.inv_bg));
+                        .rect_stroke(inner, 16.0, Stroke::new(2.0_f32, p.inv_bg));
                     ui.painter().text(
                         screen.center(),
                         egui::Align2::CENTER_CENTER,
@@ -2727,7 +2831,14 @@ impl eframe::App for MonoDropApp {
                         ui.set_opacity(toast_t);
                         egui::Frame::none()
                             .fill(p.inv_bg)
-                            .inner_margin(Margin::symmetric(14.0, 7.0))
+                            .rounding(Rounding::same(999.0))
+                            .shadow(egui::Shadow {
+                                offset: Vec2::new(0.0, 6.0),
+                                blur: 18.0,
+                                spread: 0.0,
+                                color: Color32::from_black_alpha(70),
+                            })
+                            .inner_margin(Margin::symmetric(16.0, 8.0))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(msg)
@@ -2838,9 +2949,9 @@ fn editorial_dropdown(
     );
 
     let border_col = lerp_color(p.border, p.ink, hover_t);
-    ui.painter().rect_filled(btn_rect, 2.0, p.panel_alt);
+    ui.painter().rect_filled(btn_rect, 8.0, p.panel_alt);
     ui.painter()
-        .rect_stroke(btn_rect, 2.0, Stroke::new(1.0_f32, border_col));
+        .rect_stroke(btn_rect, 8.0, Stroke::new(1.0_f32, border_col));
 
     let text_clip = Rect::from_min_max(
         Pos2::new(btn_rect.left() + 8.0, btn_rect.top()),
@@ -2892,7 +3003,14 @@ fn editorial_dropdown(
                 egui::Frame::none()
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border_strong))
-                    .inner_margin(Margin::same(3.0))
+                    .rounding(Rounding::same(10.0))
+                    .shadow(egui::Shadow {
+                        offset: Vec2::new(0.0, 8.0),
+                        blur: 20.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(75),
+                    })
+                    .inner_margin(Margin::same(4.0))
                     .show(ui, |ui| {
                         ui.set_width(width - 8.0);
                         ui.set_max_height(cur_h);
@@ -2915,7 +3033,7 @@ fn editorial_dropdown(
                                         Color32::TRANSPARENT
                                     };
                                     let fg = if is_sel { p.inv_ink } else { p.ink };
-                                    ui.painter().rect_filled(r, 1.0, bg);
+                                    ui.painter().rect_filled(r, 6.0, bg);
                                     let g = ui.painter().layout_no_wrap(
                                         label.clone(),
                                         font.clone(),
@@ -3023,14 +3141,10 @@ fn draw_status_pill(
     let total_w = galley.size().x + 30.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 30.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 2.0, p.panel);
-    painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, border_col));
+    painter.rect_filled(rect, 8.0, p.panel);
+    painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, border_col));
 
-    let dot_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 12.0, rect.center().y),
-        Vec2::splat(6.0),
-    );
-    painter.rect_filled(dot_rect, 0.0, dot_col);
+    painter.circle_filled(Pos2::new(rect.left() + 13.0, rect.center().y), 3.5, dot_col);
     painter.galley(
         Pos2::new(rect.left() + 22.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -3078,9 +3192,9 @@ fn draw_sliding_segmented(
         } else {
             p.border_strong
         };
-        ui.painter().rect_filled(l_rect, 2.0, l_bg);
+        ui.painter().rect_filled(l_rect, 10.0, l_bg);
         ui.painter()
-            .rect_stroke(l_rect, 2.0, Stroke::new(1.0_f32, l_border));
+            .rect_stroke(l_rect, 10.0, Stroke::new(1.0_f32, l_border));
         ui.painter().text(
             l_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -3102,9 +3216,9 @@ fn draw_sliding_segmented(
         } else {
             p.border_strong
         };
-        ui.painter().rect_filled(r_rect, 2.0, r_bg);
+        ui.painter().rect_filled(r_rect, 10.0, r_bg);
         ui.painter()
-            .rect_stroke(r_rect, 2.0, Stroke::new(1.0_f32, r_border));
+            .rect_stroke(r_rect, 10.0, Stroke::new(1.0_f32, r_border));
         ui.painter().text(
             r_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -3130,8 +3244,8 @@ fn draw_editorial_progress(
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 7.0), Sense::hover());
     let painter = ui.painter();
 
-    painter.rect_filled(rect, 0.0, p.panel_alt);
-    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, p.border));
+    painter.rect_filled(rect, 4.0, p.panel_alt);
+    painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, p.border));
 
     let fill_w = (rect.width() * progress.clamp(0.0, 1.0)).max(if active { 4.0 } else { 0.0 });
     if fill_w <= 0.0 {
@@ -3162,7 +3276,7 @@ fn draw_editorial_progress(
             x += 14.0;
         }
     } else {
-        painter.rect_filled(fill_rect, 0.0, color);
+        painter.rect_filled(fill_rect, 4.0, color);
     }
 }
 
@@ -3180,8 +3294,8 @@ where
     let fg = lerp_color(p.ink, p.inv_ink, hov);
     let border = lerp_color(p.border, p.inv_bg, hov);
     let painter = ui.painter();
-    painter.rect_filled(rect, 2.0, bg);
-    painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, border));
+    painter.rect_filled(rect, 8.0, bg);
+    painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, border));
     draw(painter, rect, fg);
     resp.on_hover_text(tooltip).clicked()
 }
@@ -3196,7 +3310,7 @@ fn primary_btn(text: &str, p: Palette, size: f32) -> egui::Button<'static> {
     )
     .fill(p.inv_bg)
     .stroke(Stroke::new(1.0_f32, p.inv_bg))
-    .rounding(Rounding::same(2.0))
+    .rounding(Rounding::same(6.0))
 }
 
 fn secondary_btn(text: &str, p: Palette, size: f32) -> egui::Button<'static> {
@@ -3209,7 +3323,103 @@ fn secondary_btn(text: &str, p: Palette, size: f32) -> egui::Button<'static> {
     )
     .fill(p.panel_alt)
     .stroke(Stroke::new(1.0_f32, p.border))
-    .rounding(Rounding::same(2.0))
+    .rounding(Rounding::same(6.0))
+}
+
+fn summarize_release_notes(raw: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut skip_section = false;
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            let heading = line.trim_start_matches('#').trim().to_lowercase();
+            skip_section = heading.contains("descarga") || heading.contains("download");
+            continue;
+        }
+        if skip_section {
+            continue;
+        }
+        let bullet = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "));
+        let Some(content) = bullet else {
+            continue;
+        };
+        let cleaned = strip_markdown_inline(content);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let short = if let Some((head, _)) = cleaned.split_once(':') {
+            let h = head.trim();
+            if h.chars().count() >= 10 && h.chars().count() <= 72 {
+                h.to_string()
+            } else {
+                truncate_chars(&cleaned, 76)
+            }
+        } else {
+            truncate_chars(&cleaned, 76)
+        };
+        items.push(short);
+        if items.len() >= 5 {
+            break;
+        }
+    }
+    if items.is_empty() {
+        for raw_line in raw.lines() {
+            let cleaned = strip_markdown_inline(raw_line.trim().trim_start_matches('#').trim());
+            if !cleaned.is_empty() {
+                items.push(truncate_chars(&cleaned, 76));
+                if items.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    items
+}
+
+fn strip_markdown_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(close_b) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let close_idx = i + 1 + close_b;
+                if close_idx + 1 < chars.len() && chars[close_idx + 1] == '(' {
+                    if let Some(close_p) = chars[close_idx + 2..].iter().position(|&c| c == ')') {
+                        for &c in &chars[i + 1..close_idx] {
+                            if c != '`' && c != '*' {
+                                out.push(c);
+                            }
+                        }
+                        i = close_idx + 2 + close_p + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let c = chars[i];
+        if c != '`' && c != '*' && c != '_' {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut it = s.chars();
+    let head: String = it.by_ref().take(max_chars).collect();
+    if it.next().is_some() {
+        format!("{}...", head.trim_end())
+    } else {
+        head
+    }
 }
 
 fn mono_label(ui: &mut Ui, p: Palette, text: &str) {
@@ -3226,7 +3436,8 @@ fn mono_label(ui: &mut Ui, p: Palette, text: &str) {
 fn solid_tag(ui: &mut Ui, p: Palette, text: &str) {
     egui::Frame::none()
         .fill(p.inv_bg)
-        .inner_margin(Margin::symmetric(5.0, 1.5))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(6.0, 2.0))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
@@ -3241,7 +3452,8 @@ fn solid_tag(ui: &mut Ui, p: Palette, text: &str) {
 fn outline_tag(ui: &mut Ui, p: Palette, text: &str) {
     egui::Frame::none()
         .stroke(Stroke::new(1.0_f32, p.border_strong))
-        .inner_margin(Margin::symmetric(5.0, 1.5))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(6.0, 2.0))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
@@ -3341,4 +3553,26 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(MonoDropApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summarize_release_notes;
+
+    #[test]
+    fn test_summarize_release_notes_cleans_markdown() {
+        let md = "## Novedades v2.3.0\n\
+                  - **Diseño moderno redondeado**: bordes suaves y paleta refinada.\n\
+                  - **Video sin audio (`MUTE`)**: casilla para descargar solo pista de video.\n\
+                  ### Descarga\n\
+                  - `install.exe`: instalador de Windows.\n";
+        let summary = summarize_release_notes(md);
+        assert_eq!(
+            summary,
+            vec![
+                "Diseño moderno redondeado".to_string(),
+                "Video sin audio (MUTE)".to_string(),
+            ]
+        );
+    }
 }

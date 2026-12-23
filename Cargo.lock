@@ -2020,7 +2020,7 @@ dependencies = [
 
 [[package]]
 name = "monodrop"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "arboard",
  "dirs 5.0.1",

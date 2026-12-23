@@ -62,6 +62,8 @@ pub struct DownloadJob {
     pub title: String,
     pub platform: String,
     pub is_audio: bool,
+    #[serde(default)]
+    pub video_no_audio: bool,
     pub quality: String,
     pub format: String,
     pub audio_quality: String,
@@ -583,6 +585,7 @@ pub struct DownloadParams {
     pub title: String,
     pub platform: String,
     pub is_audio: bool,
+    pub video_no_audio: bool,
     pub quality: String,
     pub format: String,
     pub audio_quality: String,
@@ -613,6 +616,7 @@ pub fn enqueue_download(
         },
         platform: params.platform,
         is_audio: params.is_audio,
+        video_no_audio: params.video_no_audio,
         quality: params.quality,
         format: params.format,
         audio_quality: params.audio_quality,
@@ -791,7 +795,21 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
         }
     } else {
         let container = job.format.as_str();
-        let format_expr = if let Ok(max_h) = job.quality.parse::<u32>() {
+        let format_expr = if job.video_no_audio {
+            if let Ok(max_h) = job.quality.parse::<u32>() {
+                if container == "mp4" {
+                    format!(
+                        "bestvideo[height<={max_h}][ext=mp4]/bestvideo[height<={max_h}]/best[height<={max_h}]/best"
+                    )
+                } else {
+                    format!("bestvideo[height<={max_h}]/best[height<={max_h}]/best")
+                }
+            } else if container == "mp4" {
+                "bestvideo[ext=mp4]/bestvideo/best".into()
+            } else {
+                "bestvideo/best".into()
+            }
+        } else if let Ok(max_h) = job.quality.parse::<u32>() {
             if container == "mp4" {
                 format!(
                     "bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={max_h}]+bestaudio/best[height<={max_h}]/best"
@@ -805,12 +823,17 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
             "bestvideo+bestaudio/best".into()
         };
 
-        args.extend([
-            "-f".into(),
-            format_expr,
-            "--merge-output-format".into(),
-            container.into(),
-        ]);
+        args.extend(["-f".into(), format_expr]);
+        if job.video_no_audio {
+            args.extend([
+                "--remux-video".into(),
+                container.into(),
+                "--postprocessor-args".into(),
+                "VideoRemuxer+ffmpeg_o:-an".into(),
+            ]);
+        } else {
+            args.extend(["--merge-output-format".into(), container.into()]);
+        }
         if job.embed_metadata {
             args.push("--add-metadata".into());
         }
@@ -1277,15 +1300,15 @@ pub fn extract_urls_from_text(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        let candidate = if let Some(rest) = line.strip_prefix("URL=") {
-            rest.trim()
-        } else {
-            line
-        };
-        if (candidate.starts_with("http://") || candidate.starts_with("https://"))
-            && !out.iter().any(|u| u == candidate)
-        {
-            out.push(candidate.to_string());
+        let line = line.strip_prefix("URL=").map(str::trim).unwrap_or(line);
+        for token in line.split_whitespace() {
+            let candidate =
+                token.trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | ',' | ';'));
+            if (candidate.starts_with("http://") || candidate.starts_with("https://"))
+                && !out.iter().any(|u| u == candidate)
+            {
+                out.push(candidate.to_string());
+            }
         }
     }
     out
@@ -1426,6 +1449,7 @@ mod tests {
             title: "Test".into(),
             platform: "Web".into(),
             is_audio: false,
+            video_no_audio: false,
             quality: "1080".into(),
             format: "mp4".into(),
             audio_quality: "0".into(),

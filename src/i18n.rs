@@ -143,6 +143,7 @@ pub struct Strings {
     pub preset_saved: &'static str,
     pub preset_applied: &'static str,
     pub show_presets: &'static str,
+    pub mute_video: &'static str,
 }
 
 pub fn tr(lang: Lang) -> &'static Strings {
@@ -176,7 +177,7 @@ static ES: Strings = Strings {
     analyze: "ANALIZAR",
     analyzing: "ANALIZANDO...",
     err_empty_url: "Ingresa o pega un enlace válido.",
-    mode_video: "VIDEO + AUDIO",
+    mode_video: "VIDEO",
     mode_audio: "SOLO AUDIO",
     quality: "CALIDAD",
     format: "FORMATO",
@@ -260,6 +261,7 @@ static ES: Strings = Strings {
     preset_saved: "PRESET GUARDADO",
     preset_applied: "PRESET APLICADO",
     show_presets: "Mostrar barra de presets",
+    mute_video: "Descargar sin audio (solo video)",
 };
 
 static EN: Strings = Strings {
@@ -279,7 +281,7 @@ static EN: Strings = Strings {
     analyze: "ANALYZE",
     analyzing: "ANALYZING...",
     err_empty_url: "Enter or paste a valid link.",
-    mode_video: "VIDEO + AUDIO",
+    mode_video: "VIDEO",
     mode_audio: "AUDIO ONLY",
     quality: "QUALITY",
     format: "FORMAT",
@@ -363,6 +365,7 @@ static EN: Strings = Strings {
     preset_saved: "PRESET SAVED",
     preset_applied: "PRESET APPLIED",
     show_presets: "Show quick presets bar",
+    mute_video: "Download without audio (video only)",
 };
 
 static ZH_CN: Strings = Strings {
@@ -382,7 +385,7 @@ static ZH_CN: Strings = Strings {
     analyze: "解析",
     analyzing: "解析中...",
     err_empty_url: "请先输入或粘贴有效链接。",
-    mode_video: "视频 + 音频",
+    mode_video: "视频",
     mode_audio: "仅音频",
     quality: "画质",
     format: "格式",
@@ -466,6 +469,7 @@ static ZH_CN: Strings = Strings {
     preset_saved: "已保存预设",
     preset_applied: "已应用预设",
     show_presets: "显示快捷预设栏",
+    mute_video: "无音频下载（仅视频）",
 };
 
 static ZH_TW: Strings = Strings {
@@ -485,7 +489,7 @@ static ZH_TW: Strings = Strings {
     analyze: "分析",
     analyzing: "分析中...",
     err_empty_url: "請先輸入或貼上有效連結。",
-    mode_video: "影片 + 音訊",
+    mode_video: "影片",
     mode_audio: "僅音訊",
     quality: "畫質",
     format: "格式",
@@ -569,6 +573,7 @@ static ZH_TW: Strings = Strings {
     preset_saved: "已儲存預設",
     preset_applied: "已套用預設",
     show_presets: "顯示快捷預設列",
+    mute_video: "無音訊下載（僅影片）",
 };
 
 static IT: Strings = Strings {
@@ -588,7 +593,7 @@ static IT: Strings = Strings {
     analyze: "ANALIZZA",
     analyzing: "ANALISI...",
     err_empty_url: "Inserisci o incolla un link valido.",
-    mode_video: "VIDEO + AUDIO",
+    mode_video: "VIDEO",
     mode_audio: "SOLO AUDIO",
     quality: "QUALITA",
     format: "FORMATO",
@@ -674,6 +679,7 @@ static IT: Strings = Strings {
     preset_saved: "PRESET SALVATO",
     preset_applied: "PRESET APPLICATO",
     show_presets: "Mostra barra preset",
+    mute_video: "Scarica senza audio (solo video)",
 };
 
 static FR: Strings = Strings {
@@ -693,7 +699,7 @@ static FR: Strings = Strings {
     analyze: "ANALYSER",
     analyzing: "ANALYSE...",
     err_empty_url: "Entrez ou collez un lien valide.",
-    mode_video: "VIDEO + AUDIO",
+    mode_video: "VIDEO",
     mode_audio: "AUDIO SEUL",
     quality: "QUALITE",
     format: "FORMAT",
@@ -777,6 +783,7 @@ static FR: Strings = Strings {
     preset_saved: "PRÉRÉGLAGE ENREGISTRÉ",
     preset_applied: "PRÉRÉGLAGE APPLIQUÉ",
     show_presets: "Afficher la barre de préréglages",
+    mute_video: "Télécharger sans audio (vidéo seule)",
 };
 
 static PT: Strings = Strings {
@@ -796,7 +803,7 @@ static PT: Strings = Strings {
     analyze: "ANALISAR",
     analyzing: "ANALISANDO...",
     err_empty_url: "Insira ou cole um link valido.",
-    mode_video: "VIDEO + AUDIO",
+    mode_video: "VIDEO",
     mode_audio: "SO AUDIO",
     quality: "QUALIDADE",
     format: "FORMATO",
@@ -880,6 +887,7 @@ static PT: Strings = Strings {
     preset_saved: "PRESET SALVO",
     preset_applied: "PRESET APLICADO",
     show_presets: "Mostrar barra de presets",
+    mute_video: "Baixar sem áudio (somente vídeo)",
 };
 
 static JA: Strings = Strings {
@@ -899,7 +907,7 @@ static JA: Strings = Strings {
     analyze: "解析",
     analyzing: "解析中...",
     err_empty_url: "有効なURLを入力または貼り付けてください。",
-    mode_video: "動画 + 音声",
+    mode_video: "動画",
     mode_audio: "音声のみ",
     quality: "画質",
     format: "形式",
@@ -983,6 +991,7 @@ static JA: Strings = Strings {
     preset_saved: "プリセットを保存",
     preset_applied: "プリセットを適用",
     show_presets: "プリセットバーを表示",
+    mute_video: "音声なしでダウンロード（動画のみ）",
 };
 
 static DE: Strings = Strings {
@@ -1002,7 +1011,7 @@ static DE: Strings = Strings {
     analyze: "ANALYSIEREN",
     analyzing: "ANALYSIERE...",
     err_empty_url: "Bitte einen gueltigen Link eingeben.",
-    mode_video: "VIDEO + AUDIO",
+    mode_video: "VIDEO",
     mode_audio: "NUR AUDIO",
     quality: "QUALITAET",
     format: "FORMAT",
@@ -1086,6 +1095,7 @@ static DE: Strings = Strings {
     preset_saved: "PRESET GESPEICHERT",
     preset_applied: "PRESET ANGEWENDET",
     show_presets: "Preset-Leiste anzeigen",
+    mute_video: "Ohne Audio herunterladen (nur Video)",
 };
 
 #[cfg(test)]
