@@ -2,7 +2,7 @@
 ; Compilar con Inno Setup 6 (ISCC.exe) o ejecutando ..\build_installer.ps1
 
 #define MyAppName "MonoDrop"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "MonoDrop"
 #define MyAppExeName "monodrop.exe"
 

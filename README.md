@@ -1,6 +1,6 @@
 # MonoDrop
 
-**Descargador universal minimalista de video y audio para Windows**, construido en **Rust** con ventana nativa de escritorio (`tao` + `wry` / WebView2) y diseño *Editorial* en alto contraste (modo oscuro y claro).
+**Descargador universal minimalista de video y audio para Windows**, construido **100% en Rust puro** con interfaz nativa acelerada por GPU (`eframe` / `egui`, sin WebView2 ni HTML/CSS/JS) y diseño *Editorial* en alto contraste (modo oscuro y claro).
 
 Descarga videos en hasta 4K o extrae únicamente el audio en el formato que necesites desde YouTube, TikTok, Instagram, X (Twitter), Facebook, Twitch, Reddit, SoundCloud, Vimeo y **más de 1,800 sitios y redes sociales**.
 
@@ -21,8 +21,8 @@ Descarga videos en hasta 4K o extrae únicamente el audio en el formato que nece
 
 ## ¿Por qué MonoDrop?
 
-- **Ultra ligero y rápido:** compilado en **Rust** como aplicación nativa de Windows (~4.5 MB), sin Electron ni runtimes pesados.
-- **Ventana nativa limpia:** WebView2 embebido en una ventana Win32 (`960×540`), sin abrir tu navegador ni instalar extensiones.
+- **Ultra ligero y rápido:** compilado **100% en Rust** con GPU nativa (`egui`), sin Electron, sin WebView2 y sin dependencias pesadas.
+- **Arranque instantáneo y bajo consumo de RAM:** sin navegador embebido ni servidor HTTP local.
 - **100% local y de código abierto:** cero publicidad, cero rastreo y código auditable bajo licencia MIT.
 
 ---
@@ -40,7 +40,7 @@ Descarga videos en hasta 4K o extrae únicamente el audio en el formato que nece
 ## Compilar desde el código fuente (desarrolladores)
 
 ### Requisitos
-- Windows 10 / 11 (x64) con WebView2 Runtime (incluido por defecto en Windows).
+- Windows 10 / 11 (x64).
 - [Rust](https://rustup.rs/) (`stable-x86_64-pc-windows-msvc`) + Visual Studio C++ Build Tools.
 - *(Opcional, solo para generar `install.exe`)* [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
@@ -56,6 +56,15 @@ El binario compilado quedará en `target\release\monodrop.exe`. Al abrirlo por p
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
 ```
+
+---
+
+## Stack tecnológico
+
+- **Interfaz nativa GPU (100% Rust):** `eframe` / `egui` (OpenGL, sin WebView2, sin Electron, sin HTML/CSS/JS)
+- **Motor asíncrono y red:** `tokio`, `reqwest`, `image`, `rfd`, `arboard`
+- **Descarga y conversión multimedia:** `yt-dlp` + `FFmpeg`
+- **Instalador Windows:** Inno Setup 6
 
 ---
 

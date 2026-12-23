@@ -1,1450 +1,2000 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use axum::{
-    extract::State,
-    http::{header, StatusCode},
-    response::{Html, IntoResponse, Json},
-    routing::{get, post},
-    Router,
+mod engine;
+mod i18n;
+
+use eframe::egui::{
+    self, Align, Color32, ColorImage, FontData, FontDefinitions, FontFamily, Id,
+    Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, TextureHandle, TextureOptions,
+    Ui, Vec2,
 };
-use chrono::Local;
-use regex::Regex;
+use engine::{
+    cancel_job, check_github_update, clear_finished_jobs, enqueue_download, inspect_url_task,
+    open_in_explorer, open_url, run_setup_tools, DownloadParams, JobStatus, MediaInfo, SharedCore,
+    APP_VERSION, GITHUB_REPO,
+};
+use i18n::{tr, Lang};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
     fs,
-    io::Cursor,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::{mpsc, Arc},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
 };
-use tao::{
-    dpi::LogicalSize,
-    event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
-    window::{Icon, WindowBuilder},
-};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    net::TcpListener,
-    process::Command,
-    sync::{Mutex, Notify, RwLock},
-};
-use uuid::Uuid;
-use wry::{WebContext, WebViewBuilder};
 
-#[derive(Debug)]
-enum UserEvent {
-    Quit,
-}
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const GITHUB_REPO: &str = "Copledot/MonoDrop";
-
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const STYLES_CSS: &str = include_str!("../web/styles.css");
-const I18N_JS: &str = include_str!("../web/i18n.js");
-const APP_JS: &str = include_str!("../web/app.js");
 const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct DownloadJob {
-    id: String,
-    url: String,
-    title: String,
-    thumbnail: String,
-    platform: String,
-    mode: String,
-    quality: String,
-    format: String,
-    audio_quality: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UserSettings {
+    dark_mode: bool,
+    lang: Lang,
     output_dir: String,
-    status: String, // queued, downloading, processing, completed, error, cancelled
-    progress: f64,
-    speed: String,
-    eta: String,
-    size: String,
-    file_path: String,
-    error: String,
-    created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct SetupState {
-    running: bool,
-    status: String,
-    message: String,
-    progress: u8,
-}
-
-struct AppState {
-    exe_bin_dir: PathBuf,
-    user_bin_dir: PathBuf,
-    default_download_dir: PathBuf,
-    jobs: RwLock<HashMap<String, DownloadJob>>,
-    job_order: RwLock<Vec<String>>,
-    job_cancels: Mutex<HashMap<String, Arc<Notify>>>,
-    cancelled_jobs: Mutex<HashMap<String, bool>>,
-    setup: RwLock<SetupState>,
-    shutdown: Arc<Notify>,
-    ui_proxy: Option<EventLoopProxy<UserEvent>>,
-}
-
-impl AppState {
-    fn resolve_binary(&self, name: &str) -> Option<PathBuf> {
-        let user_path = self.user_bin_dir.join(name);
-        if user_path.exists() {
-            return Some(user_path);
-        }
-        let exe_path = self.exe_bin_dir.join(name);
-        if exe_path.exists() {
-            return Some(exe_path);
-        }
-        None
-    }
-
-    fn ytdlp_path(&self) -> Option<PathBuf> {
-        self.resolve_binary("yt-dlp.exe")
-    }
-
-    fn ffmpeg_path(&self) -> Option<PathBuf> {
-        self.resolve_binary("ffmpeg.exe")
-    }
-
-    fn ffmpeg_dir(&self) -> PathBuf {
-        self.ffmpeg_path()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| self.user_bin_dir.clone())
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InspectReq {
-    url: String,
-    #[serde(default)]
-    cookies_browser: String,
-    #[serde(default)]
-    allow_playlist: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DownloadReq {
-    url: String,
-    #[serde(default = "default_mode")]
-    mode: String,
-    #[serde(default = "default_quality")]
-    quality: String,
-    #[serde(default)]
-    format: String,
-    #[serde(default = "default_audio_q")]
-    audio_quality: String,
-    #[serde(default)]
-    output_dir: String,
-    #[serde(default)]
-    cookies_browser: String,
-    #[serde(default)]
-    allow_playlist: bool,
-    #[serde(default)]
-    embed_subs: bool,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    thumbnail: String,
-    #[serde(default)]
-    platform: String,
-}
-
-fn default_mode() -> String {
-    "video".into()
-}
-fn default_quality() -> String {
-    "best".into()
-}
-fn default_audio_q() -> String {
-    "0".into()
-}
-
-#[derive(Deserialize)]
-struct CancelReq {
-    id: String,
-}
-
-#[derive(Deserialize)]
-struct FolderReq {
-    #[serde(default)]
-    current: String,
-    #[serde(default)]
-    path: String,
-}
-
-#[derive(Deserialize)]
-struct OpenUrlReq {
-    url: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InstallUpdateReq {
-    installer_url: String,
-}
-
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let no_browser = args.iter().any(|a| a.eq_ignore_ascii_case("--no-browser"));
-    let mut port: u16 = 8765;
-    for arg in &args {
-        if let Some(val) = arg.strip_prefix("--port=") {
-            if let Ok(p) = val.parse::<u16>() {
-                if p > 1024 {
-                    port = p;
-                }
-            }
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            dark_mode: true,
+            lang: Lang::Es,
+            output_dir: String::new(),
         }
     }
+}
 
-    let exe_dir = std::env::current_exe()
+fn settings_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("MonoDrop")
+        .join("settings.json")
+}
+
+fn load_settings() -> UserSettings {
+    fs::read_to_string(settings_path())
         .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
 
-    let exe_bin_dir = exe_dir.join("bin");
-    let local_app_dir = dirs::data_local_dir()
-        .unwrap_or_else(|| exe_dir.clone())
-        .join("MonoDrop");
-    let user_bin_dir = local_app_dir.join("bin");
-    let _ = fs::create_dir_all(&user_bin_dir);
-
-    let default_download_dir = dirs::download_dir()
-        .map(|d| d.join("MonoDrop"))
-        .unwrap_or_else(|| exe_dir.join("Downloads"));
-
-    let default_download_dir = if fs::create_dir_all(&default_download_dir).is_ok() {
-        default_download_dir
-    } else {
-        let fallback = exe_dir.join("Downloads");
-        let _ = fs::create_dir_all(&fallback);
-        fallback
-    };
-
-    if no_browser {
-        let rt = tokio::runtime::Runtime::new().expect("No se pudo iniciar Tokio");
-        rt.block_on(async move {
-            let shutdown = Arc::new(Notify::new());
-            let state = Arc::new(AppState {
-                exe_bin_dir,
-                user_bin_dir,
-                default_download_dir,
-                jobs: RwLock::new(HashMap::new()),
-                job_order: RwLock::new(Vec::new()),
-                job_cancels: Mutex::new(HashMap::new()),
-                cancelled_jobs: Mutex::new(HashMap::new()),
-                setup: RwLock::new(SetupState {
-                    running: false,
-                    status: "idle".into(),
-                    message: String::new(),
-                    progress: 0,
-                }),
-                shutdown: shutdown.clone(),
-                ui_proxy: None,
-            });
-            let (listener, _) = bind_available_port(port)
-                .await
-                .expect("No se pudo iniciar el servidor local");
-            axum::serve(listener, build_router(state))
-                .with_graceful_shutdown(async move {
-                    shutdown.notified().await;
-                })
-                .await
-                .ok();
-        });
-        return;
+fn save_settings(s: &UserSettings) {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
     }
-
-    // Modo app de escritorio nativa (ventana Win32 + WebView2 embebido, sin abrir Edge)
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
-    let shutdown = Arc::new(Notify::new());
-
-    let (port_tx, port_rx) = mpsc::channel::<u16>();
-    let server_shutdown = shutdown.clone();
-    let server_proxy = proxy.clone();
-
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().expect("No se pudo iniciar Tokio");
-        rt.block_on(async move {
-            let state = Arc::new(AppState {
-                exe_bin_dir,
-                user_bin_dir,
-                default_download_dir,
-                jobs: RwLock::new(HashMap::new()),
-                job_order: RwLock::new(Vec::new()),
-                job_cancels: Mutex::new(HashMap::new()),
-                cancelled_jobs: Mutex::new(HashMap::new()),
-                setup: RwLock::new(SetupState {
-                    running: false,
-                    status: "idle".into(),
-                    message: String::new(),
-                    progress: 0,
-                }),
-                shutdown: server_shutdown.clone(),
-                ui_proxy: Some(server_proxy),
-            });
-
-            let (listener, bound_port) = bind_available_port(port)
-                .await
-                .expect("No se pudo iniciar el servidor local");
-            let _ = port_tx.send(bound_port);
-
-            axum::serve(listener, build_router(state))
-                .with_graceful_shutdown(async move {
-                    server_shutdown.notified().await;
-                })
-                .await
-                .ok();
-        });
-    });
-
-    let bound_port = port_rx
-        .recv()
-        .expect("El servidor local no respondio con su puerto");
-    let url = format!("http://127.0.0.1:{bound_port}/");
-
-    let window_icon = Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), 64, 64).ok();
-
-    let window = WindowBuilder::new()
-        .with_title("MonoDrop")
-        .with_window_icon(window_icon)
-        .with_inner_size(LogicalSize::new(960.0, 540.0))
-        .with_min_inner_size(LogicalSize::new(760.0, 460.0))
-        .build(&event_loop)
-        .expect("No se pudo crear la ventana nativa");
-
-    let webview_data_dir = local_app_dir.join("webview2");
-    let _ = fs::create_dir_all(&webview_data_dir);
-    let mut web_context = WebContext::new(Some(webview_data_dir));
-
-    let _webview = WebViewBuilder::with_web_context(&mut web_context)
-        .with_url(&url)
-        .with_devtools(cfg!(debug_assertions))
-        .build(&window)
-        .expect("No se pudo inicializar WebView2");
-
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        match event {
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            }
-            | Event::UserEvent(UserEvent::Quit) => {
-                shutdown.notify_one();
-                *control_flow = ControlFlow::Exit;
-            }
-            _ => {}
-        }
-    });
+    if let Ok(json) = serde_json::to_string_pretty(s) {
+        let _ = fs::write(path, json);
+    }
 }
 
-fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/", get(serve_index))
-        .route("/styles.css", get(serve_css))
-        .route("/i18n.js", get(serve_i18n))
-        .route("/app.js", get(serve_js))
-        .route("/api/status", get(api_status))
-        .route("/api/setup", post(api_setup))
-        .route("/api/update-ytdlp", post(api_update_ytdlp))
-        .route("/api/inspect", post(api_inspect))
-        .route("/api/download", post(api_download))
-        .route("/api/jobs", get(api_jobs))
-        .route("/api/jobs/cancel", post(api_cancel_job))
-        .route("/api/jobs/clear", post(api_clear_jobs))
-        .route("/api/pick-folder", post(api_pick_folder))
-        .route("/api/open-folder", post(api_open_folder))
-        .route("/api/about", get(api_about))
-        .route("/api/check-update", post(api_check_update))
-        .route("/api/install-update", post(api_install_update))
-        .route("/api/open-url", post(api_open_url))
-        .route("/api/shutdown", post(api_shutdown))
-        .with_state(state)
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Color32,
+    panel: Color32,
+    panel_alt: Color32,
+    ink: Color32,
+    muted: Color32,
+    border: Color32,
+    border_strong: Color32,
+    inv_bg: Color32,
+    inv_ink: Color32,
+    ok: Color32,
+    err: Color32,
 }
 
-async fn bind_available_port(start_port: u16) -> Result<(TcpListener, u16), std::io::Error> {
-    for offset in 0..20u16 {
-        let p = start_port.saturating_add(offset);
-        let addr = SocketAddr::from(([127, 0, 0, 1], p));
-        if let Ok(listener) = TcpListener::bind(addr).await {
-            return Ok((listener, p));
+impl Palette {
+    fn dark() -> Self {
+        Self {
+            bg: Color32::from_rgb(10, 10, 10),
+            panel: Color32::from_rgb(16, 16, 16),
+            panel_alt: Color32::from_rgb(22, 22, 22),
+            ink: Color32::from_rgb(245, 245, 242),
+            muted: Color32::from_rgb(154, 154, 148),
+            border: Color32::from_rgb(42, 42, 40),
+            border_strong: Color32::from_rgb(74, 74, 70),
+            inv_bg: Color32::from_rgb(245, 245, 242),
+            inv_ink: Color32::from_rgb(10, 10, 10),
+            ok: Color32::from_rgb(74, 222, 128),
+            err: Color32::from_rgb(248, 113, 113),
         }
     }
-    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
-    let listener = TcpListener::bind(addr).await?;
-    let p = listener.local_addr()?.port();
-    Ok((listener, p))
-}
 
-async fn serve_index() -> impl IntoResponse {
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Html(INDEX_HTML),
-    )
-}
-
-async fn serve_css() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        STYLES_CSS,
-    )
-}
-
-async fn serve_i18n() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        I18N_JS,
-    )
-}
-
-async fn serve_js() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        APP_JS,
-    )
-}
-
-async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let yt = state.ytdlp_path().is_some();
-    let ff = state.ffmpeg_path().is_some();
-    let setup = state.setup.read().await.clone();
-
-    Json(json!({
-        "ok": true,
-        "ytDlpInstalled": yt,
-        "ffmpegInstalled": ff,
-        "ready": yt && ff,
-        "defaultDownloadDir": state.default_download_dir.to_string_lossy(),
-        "setup": setup
-    }))
-}
-
-async fn api_setup(State(state): State<Arc<AppState>>) -> Json<Value> {
-    if !state.setup.read().await.running {
-        let st = state.clone();
-        tokio::spawn(async move { run_setup_tools(st, false).await });
-    }
-    Json(json!({ "ok": true, "started": true }))
-}
-
-async fn api_update_ytdlp(State(state): State<Arc<AppState>>) -> Json<Value> {
-    if !state.setup.read().await.running {
-        let st = state.clone();
-        tokio::spawn(async move { run_setup_tools(st, true).await });
-    }
-    Json(json!({ "ok": true, "started": true }))
-}
-
-async fn run_setup_tools(state: Arc<AppState>, force_update_ytdlp: bool) {
-    {
-        let mut s = state.setup.write().await;
-        s.running = true;
-        s.status = "running".into();
-        s.progress = 5;
-        s.message = "Preparando descarga de motores...".into();
-    }
-
-    let result: Result<(), String> = async {
-        let client = reqwest::Client::builder()
-            .user_agent("OmniDL-Rust/1.0")
-            .build()
-            .map_err(|e| e.to_string())?;
-
-        fs::create_dir_all(&state.user_bin_dir).map_err(|e| e.to_string())?;
-
-        if state.ytdlp_path().is_none() || force_update_ytdlp {
-            {
-                let mut s = state.setup.write().await;
-                s.message = "Descargando yt-dlp (motor universal de descargas)...".into();
-                s.progress = 20;
-            }
-            let bytes = client
-                .get("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe")
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .error_for_status()
-                .map_err(|e| e.to_string())?
-                .bytes()
-                .await
-                .map_err(|e| e.to_string())?;
-
-            let target = state.user_bin_dir.join("yt-dlp.exe");
-            let tmp = state.user_bin_dir.join("yt-dlp.exe.tmp");
-            fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-            let _ = fs::remove_file(&target);
-            fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
-        }
-
-        if state.ffmpeg_path().is_none() {
-            {
-                let mut s = state.setup.write().await;
-                s.message = "Descargando FFmpeg (conversion de audio y video)...".into();
-                s.progress = 55;
-            }
-            let bytes = client
-                .get("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip")
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .error_for_status()
-                .map_err(|e| e.to_string())?
-                .bytes()
-                .await
-                .map_err(|e| e.to_string())?;
-
-            {
-                let mut s = state.setup.write().await;
-                s.message = "Extrayendo FFmpeg y FFprobe...".into();
-                s.progress = 85;
-            }
-
-            let out_dir = state.user_bin_dir.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), String> {
-                let reader = Cursor::new(bytes);
-                let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
-                for i in 0..archive.len() {
-                    let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
-                    let name = Path::new(file.name())
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-
-                    if name.eq_ignore_ascii_case("ffmpeg.exe")
-                        || name.eq_ignore_ascii_case("ffprobe.exe")
-                    {
-                        let mut out =
-                            fs::File::create(out_dir.join(&name)).map_err(|e| e.to_string())?;
-                        std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
-                    }
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-        }
-
-        Ok(())
-    }
-    .await;
-
-    let mut s = state.setup.write().await;
-    s.running = false;
-    match result {
-        Ok(()) => {
-            s.progress = 100;
-            s.status = "done".into();
-            s.message = "Motores listos.".into();
-        }
-        Err(err) => {
-            s.status = "error".into();
-            s.message = format!("Error al instalar motores: {err}");
+    fn light() -> Self {
+        Self {
+            bg: Color32::from_rgb(247, 246, 242),
+            panel: Color32::from_rgb(255, 255, 255),
+            panel_alt: Color32::from_rgb(239, 238, 233),
+            ink: Color32::from_rgb(17, 17, 17),
+            muted: Color32::from_rgb(90, 89, 85),
+            border: Color32::from_rgb(216, 214, 206),
+            border_strong: Color32::from_rgb(17, 17, 17),
+            inv_bg: Color32::from_rgb(17, 17, 17),
+            inv_ink: Color32::from_rgb(247, 246, 242),
+            ok: Color32::from_rgb(21, 128, 61),
+            err: Color32::from_rgb(185, 28, 28),
         }
     }
-}
 
-async fn api_inspect(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<InspectReq>,
-) -> (StatusCode, Json<Value>) {
-    let url = req.url.trim().to_string();
-    if url.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Ingresa una URL valida." })),
-        );
-    }
-
-    let Some(ytdlp) = state.ytdlp_path() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "yt-dlp no esta instalado todavia. Haz clic en 'Instalar motores'." })),
-        );
-    };
-
-    let mut args = vec![
-        "--dump-single-json".to_string(),
-        "--no-warnings".to_string(),
-        "--skip-download".to_string(),
-        "--encoding".to_string(),
-        "utf-8".to_string(),
-    ];
-
-    if req.allow_playlist {
-        args.push("--flat-playlist".into());
-    } else {
-        args.push("--no-playlist".into());
-    }
-
-    if !req.cookies_browser.is_empty() && req.cookies_browser != "none" {
-        args.push("--cookies-from-browser".into());
-        args.push(req.cookies_browser);
-    }
-
-    args.push(url);
-
-    let mut cmd = Command::new(&ytdlp);
-    cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let output = match tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output()).await
-    {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": format!("No se pudo ejecutar yt-dlp: {e}") })),
-            )
-        }
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": "Tiempo de espera agotado al analizar la URL." })),
-            )
-        }
-    };
-
-    if !output.status.success() || output.stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = clean_error(&stderr);
-        let msg = if msg.is_empty() {
-            "No se pudo analizar el enlace. Verifica la URL o activa las cookies del navegador."
-                .to_string()
-        } else {
-            msg
+    fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let lc = |c1: Color32, c2: Color32| -> Color32 {
+            let mix = |x: u8, y: u8| -> u8 {
+                ((x as f32) + ((y as f32) - (x as f32)) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            Color32::from_rgb(mix(c1.r(), c2.r()), mix(c1.g(), c2.g()), mix(c1.b(), c2.b()))
         };
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": msg })),
-        );
-    }
-
-    let data: Value = match serde_json::from_slice(&output.stdout) {
-        Ok(v) => v,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": format!("Error leyendo metadatos: {e}") })),
-            )
-        }
-    };
-
-    let is_playlist = data.get("_type").and_then(|v| v.as_str()) == Some("playlist")
-        || data.get("entries").and_then(|v| v.as_array()).is_some();
-    let playlist_count = data
-        .get("entries")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-
-    let title = data
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Sin titulo");
-    let uploader = data
-        .get("uploader")
-        .or_else(|| data.get("channel"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let platform = data
-        .get("extractor_key")
-        .or_else(|| data.get("extractor"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("Web");
-    let thumbnail = data
-        .get("thumbnail")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let duration = data.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
-
-    let mut quality_map: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
-    if let Some(formats) = data.get("formats").and_then(|v| v.as_array()) {
-        for f in formats {
-            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
-            if vcodec == "none" || vcodec.is_empty() {
-                continue;
-            }
-            let height = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
-            if height <= 0 {
-                continue;
-            }
-            let fps = f.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0).round();
-            let size = f
-                .get("filesize")
-                .or_else(|| f.get("filesize_approx"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-
-            let entry = quality_map.entry(height).or_insert((0.0, 0.0));
-            if fps > entry.0 {
-                entry.0 = fps;
-            }
-            if size > entry.1 {
-                entry.1 = size;
-            }
+        Self {
+            bg: lc(a.bg, b.bg),
+            panel: lc(a.panel, b.panel),
+            panel_alt: lc(a.panel_alt, b.panel_alt),
+            ink: lc(a.ink, b.ink),
+            muted: lc(a.muted, b.muted),
+            border: lc(a.border, b.border),
+            border_strong: lc(a.border_strong, b.border_strong),
+            inv_bg: lc(a.inv_bg, b.inv_bg),
+            inv_ink: lc(a.inv_ink, b.inv_ink),
+            ok: lc(a.ok, b.ok),
+            err: lc(a.err, b.err),
         }
     }
-
-    let qualities: Vec<Value> = quality_map
-        .into_iter()
-        .rev()
-        .map(|(h, (fps, sz))| {
-            let tag = if h >= 2160 {
-                "4K"
-            } else if h >= 1440 {
-                "2K"
-            } else if h >= 1080 {
-                "Full HD"
-            } else if h >= 720 {
-                "HD"
-            } else {
-                "SD"
-            };
-            let label = if fps >= 50.0 {
-                format!("{h}p {tag} ({}fps)", fps as i64)
-            } else {
-                format!("{h}p {tag}")
-            };
-            json!({
-                "value": h.to_string(),
-                "label": label,
-                "height": h,
-                "fps": fps,
-                "sizeText": if sz > 0.0 { format_bytes(sz) } else { String::new() }
-            })
-        })
-        .collect();
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "info": {
-                "title": title,
-                "uploader": uploader,
-                "platform": platform,
-                "thumbnail": thumbnail,
-                "duration": duration,
-                "durationText": format_duration(duration),
-                "isPlaylist": is_playlist,
-                "playlistCount": playlist_count,
-                "qualities": qualities
-            }
-        })),
-    )
 }
 
-async fn api_download(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<DownloadReq>,
-) -> (StatusCode, Json<Value>) {
-    let url = req.url.trim().to_string();
-    if url.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "URL requerida." })),
-        );
-    }
+struct MonoDropApp {
+    rt: tokio::runtime::Runtime,
+    core: Arc<SharedCore>,
+    settings: UserSettings,
 
-    if state.ytdlp_path().is_none() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "yt-dlp no esta instalado." })),
-        );
-    }
-
-    let output_dir = if req.output_dir.trim().is_empty() {
-        state.default_download_dir.clone()
-    } else {
-        let p = PathBuf::from(req.output_dir.trim());
-        if fs::create_dir_all(&p).is_ok() {
-            p
-        } else {
-            state.default_download_dir.clone()
-        }
-    };
-
-    let format = if req.format.trim().is_empty() {
-        if req.mode == "audio" {
-            "mp3".to_string()
-        } else {
-            "mp4".to_string()
-        }
-    } else {
-        req.format.trim().to_lowercase()
-    };
-
-    let id = Uuid::new_v4().simple().to_string()[..10].to_string();
-    let job = DownloadJob {
-        id: id.clone(),
-        url: url.clone(),
-        title: if req.title.trim().is_empty() {
-            url.clone()
-        } else {
-            req.title.clone()
-        },
-        thumbnail: req.thumbnail.clone(),
-        platform: req.platform.clone(),
-        mode: req.mode.clone(),
-        quality: req.quality.clone(),
-        format,
-        audio_quality: req.audio_quality.clone(),
-        output_dir: output_dir.to_string_lossy().to_string(),
-        status: "queued".into(),
-        progress: 0.0,
-        speed: String::new(),
-        eta: String::new(),
-        size: String::new(),
-        file_path: String::new(),
-        error: String::new(),
-        created_at: Local::now().format("%H:%M:%S").to_string(),
-    };
-
-    {
-        let mut jobs = state.jobs.write().await;
-        jobs.insert(id.clone(), job.clone());
-    }
-    {
-        let mut order = state.job_order.write().await;
-        order.insert(0, id.clone());
-    }
-
-    let st = state.clone();
-    tokio::spawn(async move {
-        execute_download(
-            st,
-            id,
-            req.cookies_browser,
-            req.allow_playlist,
-            req.embed_subs,
-        )
-        .await;
-    });
-
-    (StatusCode::OK, Json(json!({ "ok": true, "job": job })))
-}
-
-async fn execute_download(
-    state: Arc<AppState>,
-    job_id: String,
+    url_input: String,
+    is_audio: bool,
+    video_quality: String,
+    video_format: String,
+    audio_format: String,
+    audio_quality: String,
     cookies_browser: String,
     allow_playlist: bool,
     embed_subs: bool,
-) {
-    let Some(ytdlp) = state.ytdlp_path() else {
-        return;
-    };
+    show_advanced: bool,
+    show_about: bool,
 
-    let job = match state.jobs.read().await.get(&job_id).cloned() {
-        Some(j) => j,
-        None => return,
-    };
+    inspected: Option<MediaInfo>,
+    thumb_tex: Option<TextureHandle>,
+    inline_error: Option<String>,
 
-    {
-        if let Some(j) = state.jobs.write().await.get_mut(&job_id) {
-            j.status = "downloading".into();
+    toast: Option<(String, Instant)>,
+    download_confirm_until: Option<Instant>,
+    open_dropdown: Option<String>,
+    preview_appear_at: Option<Instant>,
+}
+
+impl MonoDropApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_fonts(&cc.egui_ctx);
+
+        let rt = tokio::runtime::Runtime::new().expect("No se pudo iniciar Tokio");
+        let core = SharedCore::new();
+
+        let mut settings = load_settings();
+        if settings.output_dir.trim().is_empty() {
+            settings.output_dir = core.default_download_dir.to_string_lossy().to_string();
+        }
+
+        // Comprobación silenciosa de actualizaciones al iniciar
+        let core_upd = core.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            check_github_update(core_upd).await;
+        });
+
+        Self {
+            rt,
+            core,
+            settings,
+            url_input: String::new(),
+            is_audio: false,
+            video_quality: "best".into(),
+            video_format: "mp4".into(),
+            audio_format: "mp3".into(),
+            audio_quality: "0".into(),
+            cookies_browser: "none".into(),
+            allow_playlist: false,
+            embed_subs: false,
+            show_advanced: false,
+            show_about: false,
+            inspected: None,
+            thumb_tex: None,
+            inline_error: None,
+            toast: None,
+            download_confirm_until: None,
+            open_dropdown: None,
+            preview_appear_at: None,
         }
     }
 
-    let output_template = PathBuf::from(&job.output_dir)
-        .join("%(title).180B [%(id)s].%(ext)s")
-        .to_string_lossy()
-        .to_string();
-
-    let mut args = vec![
-        "--newline".to_string(),
-        "--progress".to_string(),
-        "--no-colors".to_string(),
-        "--encoding".to_string(),
-        "utf-8".to_string(),
-        "--ffmpeg-location".to_string(),
-        state.ffmpeg_dir().to_string_lossy().to_string(),
-        "-o".to_string(),
-        output_template,
-    ];
-
-    if allow_playlist {
-        args.push("--yes-playlist".into());
-    } else {
-        args.push("--no-playlist".into());
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_millis(2600)));
     }
 
-    if !cookies_browser.is_empty() && cookies_browser != "none" {
-        args.push("--cookies-from-browser".into());
-        args.push(cookies_browser);
-    }
-
-    if job.mode == "audio" {
-        let fmt = job.format.as_str();
-        args.extend([
-            "-x".into(),
-            "--audio-format".into(),
-            fmt.into(),
-            "--audio-quality".into(),
-            job.audio_quality.clone(),
-            "--add-metadata".into(),
-        ]);
-        if matches!(fmt, "mp3" | "m4a" | "flac" | "opus") {
-            args.push("--embed-thumbnail".into());
-        }
-    } else {
-        let container = job.format.as_str();
-        let format_expr = if let Ok(max_h) = job.quality.parse::<u32>() {
-            if container == "mp4" {
-                format!(
-                    "bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={max_h}]+bestaudio/best[height<={max_h}]/best"
-                )
-            } else {
-                format!("bestvideo[height<={max_h}]+bestaudio/best[height<={max_h}]/best")
-            }
-        } else if container == "mp4" {
-            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".into()
-        } else {
-            "bestvideo+bestaudio/best".into()
-        };
-
-        args.extend([
-            "-f".into(),
-            format_expr,
-            "--merge-output-format".into(),
-            container.into(),
-            "--add-metadata".into(),
-        ]);
-
-        if embed_subs {
-            args.extend([
-                "--write-subs".into(),
-                "--write-auto-subs".into(),
-                "--sub-langs".into(),
-                "es.*,en.*".into(),
-                "--embed-subs".into(),
-            ]);
-        }
-    }
-
-    args.extend([
-        "--print".into(),
-        "after_move:FINAL_FILE:%(filepath)s".into(),
-        job.url.clone(),
-    ]);
-
-    let mut cmd = Command::new(&ytdlp);
-    cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(j) = state.jobs.write().await.get_mut(&job_id) {
-                j.status = "error".into();
-                j.error = format!("Error iniciando yt-dlp: {e}");
-            }
+    fn trigger_inspect(&mut self) {
+        let url = self.url_input.trim().to_string();
+        if url.is_empty() {
+            self.inline_error = Some(tr(self.settings.lang).err_empty_url.to_string());
             return;
         }
-    };
+        self.inline_error = None;
+        let core = self.core.clone();
+        let cookies = self.cookies_browser.clone();
+        let playlist = self.allow_playlist;
+        self.rt.spawn(async move {
+            inspect_url_task(core, url, cookies, playlist).await;
+        });
+    }
 
-    let cancel_notify = Arc::new(Notify::new());
-    state
-        .job_cancels
-        .lock()
-        .await
-        .insert(job_id.clone(), cancel_notify.clone());
+    fn trigger_download(&mut self) {
+        let url = self.url_input.trim().to_string();
+        if url.is_empty() {
+            self.inline_error = Some(tr(self.settings.lang).err_empty_url.to_string());
+            return;
+        }
+        self.inline_error = None;
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+        let (title, platform) = match &self.inspected {
+            Some(info) if info.url == url => (info.title.clone(), info.platform.clone()),
+            _ => (url.clone(), String::new()),
+        };
 
-    let progress_re = Regex::new(
-        r"\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+~?(\S+))?(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?",
-    )
-    .unwrap();
-    let dest_re = Regex::new(
-        r#"\[(?:download|Merger|ExtractAudio)\]\s+(?:Destination:\s+|Merging formats into\s+"?)(.+?)"?$"#,
-    )
-    .unwrap();
+        let params = DownloadParams {
+            url,
+            title,
+            platform,
+            is_audio: self.is_audio,
+            quality: if self.is_audio {
+                "best".into()
+            } else {
+                self.video_quality.clone()
+            },
+            format: if self.is_audio {
+                self.audio_format.clone()
+            } else {
+                self.video_format.clone()
+            },
+            audio_quality: self.audio_quality.clone(),
+            output_dir: self.settings.output_dir.clone(),
+            cookies_browser: self.cookies_browser.clone(),
+            allow_playlist: self.allow_playlist,
+            embed_subs: self.embed_subs,
+        };
 
-    let st_out = state.clone();
-    let jid_out = job_id.clone();
-    let out_task = tokio::spawn(async move {
-        if let Some(out) = stdout {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(raw)) = lines.next_line().await {
-                let line = raw.trim();
-                if let Some(path) = line.strip_prefix("FINAL_FILE:") {
-                    if let Some(j) = st_out.jobs.write().await.get_mut(&jid_out) {
-                        j.file_path = path.trim().to_string();
+        enqueue_download(self.rt.handle(), self.core.clone(), params);
+        self.download_confirm_until = Some(Instant::now() + Duration::from_millis(1100));
+        self.show_toast(tr(self.settings.lang).toast_download_started);
+    }
+
+    fn apply_visuals(&self, ctx: &egui::Context, p: Palette) {
+        let mut visuals = if self.settings.dark_mode {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        visuals.panel_fill = p.bg;
+        visuals.window_fill = p.panel;
+        visuals.extreme_bg_color = p.panel_alt;
+        visuals.faint_bg_color = p.panel_alt;
+        visuals.override_text_color = None;
+        visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
+        visuals.window_rounding = Rounding::same(2.0);
+        visuals.widgets.noninteractive.bg_fill = p.panel;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.ink);
+        visuals.widgets.noninteractive.rounding = Rounding::same(2.0);
+        visuals.widgets.inactive.bg_fill = p.panel_alt;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.ink);
+        visuals.widgets.inactive.rounding = Rounding::same(2.0);
+        visuals.widgets.hovered.bg_fill = p.panel;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.ink);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.ink);
+        visuals.widgets.hovered.rounding = Rounding::same(2.0);
+        visuals.widgets.active.bg_fill = p.inv_bg;
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.inv_ink);
+        visuals.widgets.active.rounding = Rounding::same(2.0);
+        visuals.widgets.open.bg_fill = p.panel_alt;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.ink);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.ink);
+        visuals.selection.bg_fill = p.inv_bg;
+        visuals.selection.stroke = Stroke::new(1.0_f32, p.inv_ink);
+        ctx.set_visuals(visuals);
+    }
+}
+
+impl eframe::App for MonoDropApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Recoger resultado de análisis si llegó
+        if let Some(res) = self.core.inspect_result.lock().unwrap().take() {
+            match res {
+                Ok(info) => {
+                    if let Some((w, h, rgba)) = &info.thumb_rgba {
+                        let img = ColorImage::from_rgba_unmultiplied([*w, *h], rgba);
+                        self.thumb_tex =
+                            Some(ctx.load_texture("preview_thumb", img, TextureOptions::LINEAR));
+                    } else {
+                        self.thumb_tex = None;
                     }
-                    continue;
+                    self.video_quality = "best".into();
+                    self.inspected = Some(info);
+                    self.preview_appear_at = Some(Instant::now());
+                    self.inline_error = None;
                 }
+                Err(e) => {
+                    self.inline_error = Some(e);
+                    self.inspected = None;
+                    self.thumb_tex = None;
+                }
+            }
+        }
 
-                if let Some(caps) = progress_re.captures(line) {
-                    if let Some(j) = st_out.jobs.write().await.get_mut(&jid_out) {
-                        if let Some(m) = caps.get(1) {
-                            if let Ok(pct) = m.as_str().parse::<f64>() {
-                                j.progress = pct;
+        // Mantener animaciones fluidas mientras haya actividad
+        let inspecting = *self.core.inspecting.lock().unwrap();
+        let setup_state = self.core.setup.lock().unwrap().clone();
+        let update_state = self.core.update.lock().unwrap().clone();
+        let jobs = self.core.jobs.lock().unwrap().clone();
+        let has_active_jobs = jobs.iter().any(|j| {
+            matches!(
+                j.status,
+                JobStatus::Queued | JobStatus::Downloading | JobStatus::Processing
+            )
+        });
+        if inspecting
+            || setup_state.running
+            || has_active_jobs
+            || self.toast.is_some()
+            || self.download_confirm_until.is_some()
+            || self.open_dropdown.is_some()
+            || jobs.is_empty()
+        {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+
+        if let Some((_, until)) = &self.toast {
+            if Instant::now() >= *until {
+                self.toast = None;
+            }
+        }
+        if let Some(until) = self.download_confirm_until {
+            if Instant::now() >= until {
+                self.download_confirm_until = None;
+            }
+        }
+
+        // Animación suave de transición entre tema oscuro y claro
+        let theme_target = if self.settings.dark_mode { 0.0_f32 } else { 1.0_f32 };
+        let theme_t = ctx.animate_value_with_time(Id::new("theme_fade"), theme_target, 0.28);
+        let p = Palette::lerp(Palette::dark(), Palette::light(), theme_t);
+        self.apply_visuals(ctx, p);
+        let t = tr(self.settings.lang);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(p.bg).inner_margin(Margin::same(14.0)))
+            .show(ctx, |ui| {
+                // ===== TOP BAR =====
+                ui.horizontal(|ui| {
+                    // Logo amigable blanco y negro
+                    draw_monodrop_logo(ui, 34.0);
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("MONODROP")
+                                .size(16.0)
+                                .strong()
+                                .color(p.ink),
+                        );
+                        ui.label(
+                            RichText::new(t.sub)
+                                .family(FontFamily::Monospace)
+                                .size(9.5)
+                                .color(p.muted),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Botón tema oscuro/claro
+                        if icon_square_btn(ui, p, t.tip_theme, |painter, rect, fg| {
+                            let c = rect.center();
+                            if self.settings.dark_mode {
+                                painter.circle_stroke(c, 4.2, Stroke::new(1.5_f32, fg));
+                                for i in 0..8 {
+                                    let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                                    let p1 = c + Vec2::new(a.cos(), a.sin()) * 6.2;
+                                    let p2 = c + Vec2::new(a.cos(), a.sin()) * 8.0;
+                                    painter.line_segment([p1, p2], Stroke::new(1.4_f32, fg));
+                                }
+                            } else {
+                                painter.circle_stroke(c, 5.5, Stroke::new(1.6_f32, fg));
+                                painter.circle_filled(c + Vec2::new(2.5, -1.5), 4.2, p.panel);
+                            }
+                        }) {
+                            self.settings.dark_mode = !self.settings.dark_mode;
+                            save_settings(&self.settings);
+                        }
+
+                        // Botón Acerca de (i)
+                        if icon_square_btn(ui, p, t.tip_about, |painter, rect, fg| {
+                            let c = rect.center();
+                            painter.circle_stroke(c, 6.8, Stroke::new(1.5_f32, fg));
+                            painter.circle_filled(c + Vec2::new(0.0, -3.0), 1.0, fg);
+                            painter.line_segment(
+                                [c + Vec2::new(0.0, -0.5), c + Vec2::new(0.0, 3.8)],
+                                Stroke::new(1.6_f32, fg),
+                            );
+                        }) {
+                            self.show_about = true;
+                        }
+
+                        // Botón Abrir carpeta
+                        if icon_square_btn(ui, p, t.tip_open_folder, |painter, rect, fg| {
+                            let c = rect.center();
+                            let r = Rect::from_center_size(c + Vec2::new(0.0, 1.0), Vec2::new(13.0, 9.0));
+                            painter.rect_stroke(r, 1.0, Stroke::new(1.5_f32, fg));
+                            painter.line_segment(
+                                [r.left_top() + Vec2::new(0.0, -2.0), r.left_top() + Vec2::new(5.5, -2.0)],
+                                Stroke::new(1.5_f32, fg),
+                            );
+                        }) {
+                            open_in_explorer(&self.settings.output_dir, &self.core.default_download_dir);
+                        }
+
+                        // Botón Actualizar yt-dlp
+                        if icon_square_btn(ui, p, t.tip_update_engine, |painter, rect, fg| {
+                            let c = rect.center();
+                            painter.circle_stroke(c, 5.5, Stroke::new(1.5_f32, fg));
+                            painter.line_segment(
+                                [c + Vec2::new(2.5, -5.5), c + Vec2::new(6.2, -5.5)],
+                                Stroke::new(1.5_f32, fg),
+                            );
+                            painter.line_segment(
+                                [c + Vec2::new(6.2, -5.5), c + Vec2::new(6.2, -1.8)],
+                                Stroke::new(1.5_f32, fg),
+                            );
+                        }) {
+                            let core = self.core.clone();
+                            self.rt.spawn(async move { run_setup_tools(core, true).await });
+                            self.show_toast(t.toast_updating_engine);
+                        }
+
+                        // Badge actualización disponible
+                        if update_state.update_available {
+                            let btn = egui::Button::new(
+                                RichText::new(format!("{} v{}", t.update_pill, update_state.latest_version))
+                                    .family(FontFamily::Monospace)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(5, 46, 22)),
+                            )
+                            .fill(p.ok)
+                            .stroke(Stroke::new(1.0_f32, p.ok))
+                            .rounding(Rounding::same(2.0));
+                            if ui.add_sized([0.0, 30.0], btn).clicked() {
+                                self.show_about = true;
                             }
                         }
-                        if let Some(m) = caps.get(2) {
-                            j.size = m.as_str().to_string();
-                        }
-                        if let Some(m) = caps.get(3) {
-                            j.speed = m.as_str().to_string();
-                        }
-                        if let Some(m) = caps.get(4) {
-                            j.eta = m.as_str().to_string();
-                        }
-                        j.status = "downloading".into();
-                    }
-                    continue;
+
+                        // Estado de motores (compacto, ajustado al texto)
+                        let ready = self.core.engines_ready();
+                        let (status_txt, dot_col, border_col) = if setup_state.running {
+                            (t.installing, p.muted, p.border)
+                        } else if ready {
+                            (t.engines_ready, p.ok, p.border_strong)
+                        } else {
+                            (t.engines_missing, p.err, p.err)
+                        };
+                        draw_status_pill(
+                            ui,
+                            p,
+                            status_txt,
+                            dot_col,
+                            border_col,
+                            if ready { p.ink } else { dot_col },
+                        );
+                    });
+                });
+
+                ui.add_space(6.0);
+                let sep_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 1.0));
+                ui.painter().rect_filled(sep_rect, 0.0, p.border);
+                ui.add_space(10.0);
+
+                // ===== BANNER SETUP SI FALTAN MOTORES =====
+                if !self.core.engines_ready() || setup_state.running {
+                    egui::Frame::none()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0_f32, p.border_strong))
+                        .inner_margin(Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(t.setup_title)
+                                            .family(FontFamily::Monospace)
+                                            .size(10.5)
+                                            .strong()
+                                            .color(p.ink),
+                                    );
+                                    let msg = if let Some(err) = &setup_state.error {
+                                        err.as_str()
+                                    } else if setup_state.running {
+                                        setup_state.message.as_str()
+                                    } else {
+                                        t.setup_msg
+                                    };
+                                    ui.label(RichText::new(msg).size(11.5).color(p.muted));
+                                    if setup_state.running {
+                                        ui.add_space(4.0);
+                                        draw_editorial_progress(ui, p, setup_state.progress, true, false, false);
+                                    }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !setup_state.running,
+                                            primary_btn(t.install_btn, p, 10.5),
+                                        )
+                                        .clicked()
+                                    {
+                                        let core = self.core.clone();
+                                        self.rt.spawn(async move { run_setup_tools(core, false).await });
+                                        self.show_toast(t.toast_installing);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
                 }
 
-                if line.starts_with("[ExtractAudio]")
-                    || line.starts_with("[Merger]")
-                    || line.starts_with("[Metadata]")
-                    || line.starts_with("[EmbedThumbnail]")
-                    || line.starts_with("[VideoRemuxer]")
-                {
-                    if let Some(j) = st_out.jobs.write().await.get_mut(&jid_out) {
-                        j.status = "processing".into();
-                        j.progress = 99.0;
-                    }
-                }
+                // ===== WORKSPACE 2 COLUMNAS (calibrado exacto al ancho disponible) =====
+                let avail = ui.available_size();
+                let gap = 10.0;
+                let left_outer = ((avail.x - gap) * 0.585).floor().max(320.0);
+                let right_outer = (avail.x - gap - left_outer).floor().max(220.0);
+                let inner_h = (avail.y - 28.0).max(200.0);
 
-                if let Some(caps) = dest_re.captures(line) {
-                    if let Some(m) = caps.get(1) {
-                        if let Some(j) = st_out.jobs.write().await.get_mut(&jid_out) {
-                            if j.file_path.is_empty() {
-                                j.file_path = m.as_str().trim().trim_matches('"').to_string();
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.horizontal_top(|ui| {
+                    // --- PANEL IZQUIERDO ---
+                    egui::Frame::none()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .inner_margin(Margin::same(13.0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.vertical(|ui| {
+                            let content_w = left_outer - 28.0;
+                            ui.set_width(content_w);
+                            ui.set_min_height(inner_h);
+                            ui.set_max_height(inner_h);
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("left_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let full_w = ui.available_width();
+
+                                    // URL + Pegar + Analizar (alineado exacto a full_w)
+                                    ui.horizontal(|ui| {
+                                        let paste_w = 58.0;
+                                        let analyze_w = 82.0;
+                                        let input_w = (full_w - paste_w - analyze_w - 12.0).max(120.0);
+                                        let te = egui::TextEdit::singleline(&mut self.url_input)
+                                            .desired_width(input_w)
+                                            .hint_text(t.url_placeholder)
+                                            .margin(Vec2::new(8.0, 7.0));
+                                        let resp = ui.add(te);
+                                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                            self.trigger_inspect();
+                                        }
+
+                                        if ui.add_sized([paste_w, 30.0], secondary_btn(t.paste, p, 10.0)).clicked() {
+                                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                                if let Ok(text) = cb.get_text() {
+                                                    self.url_input = text.trim().to_string();
+                                                    if self.url_input.starts_with("http") {
+                                                        self.trigger_inspect();
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        let inspect_lbl = if inspecting { t.analyzing } else { t.analyze };
+                                        if ui
+                                            .add_enabled_ui(!inspecting, |ui| {
+                                                ui.add_sized([analyze_w, 30.0], secondary_btn(inspect_lbl, p, 10.0))
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            self.trigger_inspect();
+                                        }
+                                    });
+
+                                    if let Some(err) = &self.inline_error {
+                                        ui.add_space(6.0);
+                                        egui::Frame::none()
+                                            .fill(p.panel_alt)
+                                            .stroke(Stroke::new(1.0_f32, p.err))
+                                            .inner_margin(Margin::symmetric(8.0, 6.0))
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new(err).size(11.5).color(p.err));
+                                            });
+                                    }
+
+                                    // Vista previa si hay metadata (con entrada animada)
+                                    if let Some(info) = &self.inspected {
+                                        let appear = self
+                                            .preview_appear_at
+                                            .map(|st| (st.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0))
+                                            .unwrap_or(1.0);
+                                        if appear < 1.0 {
+                                            ctx.request_repaint();
+                                        }
+                                        ui.add_space(8.0 + (1.0 - appear) * 6.0);
+                                        egui::Frame::none()
+                                            .fill(p.panel_alt)
+                                            .stroke(Stroke::new(1.0_f32, p.border))
+                                            .inner_margin(Margin::same(7.0))
+                                            .show(ui, |ui| {
+                                                ui.set_opacity(appear);
+                                                ui.horizontal(|ui| {
+                                                    if let Some(tex) = &self.thumb_tex {
+                                                        ui.image((tex.id(), Vec2::new(96.0, 54.0)));
+                                                    }
+                                                    ui.vertical(|ui| {
+                                                        ui.horizontal(|ui| {
+                                                            solid_tag(ui, p, &info.platform.to_uppercase());
+                                                            if !info.duration_text.is_empty() {
+                                                                outline_tag(ui, p, &info.duration_text);
+                                                            }
+                                                            if info.is_playlist {
+                                                                outline_tag(
+                                                                    ui,
+                                                                    p,
+                                                                    &format!("PLAYLIST ({})", info.playlist_count),
+                                                                );
+                                                            }
+                                                        });
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&info.title)
+                                                                    .size(12.0)
+                                                                    .strong()
+                                                                    .color(p.ink),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        if !info.uploader.is_empty() {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&info.uploader)
+                                                                        .size(10.5)
+                                                                        .color(p.muted),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                    }
+
+                                    ui.add_space(10.0);
+
+                                    // Selector deslizante animado VIDEO + AUDIO / SOLO AUDIO
+                                    draw_sliding_segmented(
+                                        ui,
+                                        p,
+                                        &mut self.is_audio,
+                                        t.mode_video,
+                                        t.mode_audio,
+                                    );
+
+                                    ui.add_space(10.0);
+
+                                    // Opciones Video o Solo Audio (2 columnas alineadas exactas a full_w)
+                                    let col_w = (full_w - 8.0) * 0.5;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if !self.is_audio {
+                                            ui.vertical(|ui| {
+                                                ui.set_width(col_w);
+                                                mono_label(ui, p, t.quality);
+                                                let mut opts: Vec<(String, String)> = vec![(
+                                                    "best".into(),
+                                                    t.best_available.into(),
+                                                )];
+                                                if let Some(info) = &self.inspected {
+                                                    if !info.qualities.is_empty() {
+                                                        for q in &info.qualities {
+                                                            opts.push((q.value.clone(), q.label.clone()));
+                                                        }
+                                                    }
+                                                }
+                                                if opts.len() == 1 {
+                                                    for (v, l) in [
+                                                        ("2160", "2160p (4K UHD)"),
+                                                        ("1440", "1440p (2K QHD)"),
+                                                        ("1080", "1080p (Full HD)"),
+                                                        ("720", "720p (HD)"),
+                                                        ("480", "480p (SD)"),
+                                                        ("360", "360p"),
+                                                    ] {
+                                                        opts.push((v.into(), l.into()));
+                                                    }
+                                                }
+                                                editorial_dropdown(
+                                                    ui,
+                                                    p,
+                                                    "dd_video_q",
+                                                    col_w,
+                                                    &mut self.video_quality,
+                                                    &opts,
+                                                    &mut self.open_dropdown,
+                                                );
+                                            });
+                                            ui.vertical(|ui| {
+                                                ui.set_width(col_w);
+                                                mono_label(ui, p, t.format);
+                                                let opts = vec![
+                                                    ("mp4".into(), t.opt_mp4.into()),
+                                                    ("mkv".into(), t.opt_mkv.into()),
+                                                    ("webm".into(), t.opt_webm.into()),
+                                                ];
+                                                editorial_dropdown(
+                                                    ui,
+                                                    p,
+                                                    "dd_video_fmt",
+                                                    col_w,
+                                                    &mut self.video_format,
+                                                    &opts,
+                                                    &mut self.open_dropdown,
+                                                );
+                                            });
+                                        } else {
+                                            ui.vertical(|ui| {
+                                                ui.set_width(col_w);
+                                                mono_label(ui, p, t.audio_format);
+                                                let opts = vec![
+                                                    ("mp3".into(), t.opt_mp3.into()),
+                                                    ("m4a".into(), "M4A / AAC".into()),
+                                                    ("flac".into(), t.opt_flac.into()),
+                                                    ("wav".into(), t.opt_wav.into()),
+                                                    ("opus".into(), t.opt_opus.into()),
+                                                    ("ogg".into(), "OGG (Vorbis)".into()),
+                                                    ("aac".into(), "AAC".into()),
+                                                ];
+                                                editorial_dropdown(
+                                                    ui,
+                                                    p,
+                                                    "dd_audio_fmt",
+                                                    col_w,
+                                                    &mut self.audio_format,
+                                                    &opts,
+                                                    &mut self.open_dropdown,
+                                                );
+                                            });
+                                            ui.vertical(|ui| {
+                                                ui.set_width(col_w);
+                                                mono_label(ui, p, t.audio_bitrate);
+                                                let opts = vec![
+                                                    ("0".into(), t.best_original.into()),
+                                                    ("320K".into(), "320 kbps".into()),
+                                                    ("256K".into(), "256 kbps".into()),
+                                                    ("192K".into(), "192 kbps".into()),
+                                                    ("128K".into(), "128 kbps".into()),
+                                                ];
+                                                editorial_dropdown(
+                                                    ui,
+                                                    p,
+                                                    "dd_audio_q",
+                                                    col_w,
+                                                    &mut self.audio_quality,
+                                                    &opts,
+                                                    &mut self.open_dropdown,
+                                                );
+                                            });
+                                        }
+                                    });
+
+                                    ui.add_space(10.0);
+
+                                    // Carpeta de destino (alineada exacta a full_w y misma altura que CAMBIAR)
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(full_w, 30.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            let change_w = 76.0;
+                                            let dest_outer_w = (full_w - change_w - 6.0).max(120.0);
+                                            egui::Frame::none()
+                                                .fill(p.panel_alt)
+                                                .stroke(Stroke::new(1.0_f32, p.border))
+                                                .inner_margin(Margin::symmetric(8.0, 0.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(dest_outer_w - 16.0);
+                                                    ui.set_height(30.0);
+                                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                                        ui.label(
+                                                            RichText::new(t.dest)
+                                                                .family(FontFamily::Monospace)
+                                                                .size(9.5)
+                                                                .strong()
+                                                                .color(p.muted),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&self.settings.output_dir)
+                                                                    .size(11.0)
+                                                                    .color(p.ink),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    });
+                                                });
+
+                                            if ui.add_sized([change_w, 30.0], secondary_btn(t.change, p, 9.5)).clicked() {
+                                                if let Some(dir) = rfd::FileDialog::new()
+                                                    .set_directory(&self.settings.output_dir)
+                                                    .pick_folder()
+                                                {
+                                                    self.settings.output_dir = dir.to_string_lossy().to_string();
+                                                    save_settings(&self.settings);
+                                                    self.show_toast(t.toast_folder_updated);
+                                                }
+                                            }
+                                        },
+                                    );
+
+                                    ui.add_space(8.0);
+
+                                    // Opciones avanzadas plegables (alineadas exactas a full_w)
+                                    let adv_t = ui.ctx().animate_value_with_time(
+                                        Id::new("adv_open_anim"),
+                                        if self.show_advanced { 1.0_f32 } else { 0.0_f32 },
+                                        0.22,
+                                    );
+                                    let adv_inner_w = (full_w - 20.0).max(120.0);
+                                    egui::Frame::none()
+                                        .fill(p.panel_alt)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            lerp_color(p.border, p.border_strong, adv_t),
+                                        ))
+                                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(adv_inner_w);
+                                            let header_resp = ui.horizontal(|ui| {
+                                                ui.set_width(adv_inner_w);
+                                                ui.label(
+                                                    RichText::new(t.advanced)
+                                                        .family(FontFamily::Monospace)
+                                                        .size(9.5)
+                                                        .strong()
+                                                        .color(lerp_color(p.muted, p.ink, adv_t)),
+                                                );
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    let (chev_r, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(14.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    draw_rotating_chevron(
+                                                        ui.painter(),
+                                                        chev_r.center(),
+                                                        adv_t,
+                                                        lerp_color(p.muted, p.ink, adv_t),
+                                                    );
+                                                });
+                                            });
+                                            if header_resp.response.interact(Sense::click()).clicked() {
+                                                self.show_advanced = !self.show_advanced;
+                                            }
+
+                                            if adv_t > 0.01 {
+                                                let body_h = 94.0 * ease_out_cubic(adv_t);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(adv_inner_w, body_h),
+                                                    Layout::top_down(Align::Min),
+                                                    |ui| {
+                                                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                                        ui.set_opacity(adv_t);
+                                                        ui.add_space(6.0);
+                                                        mono_label(ui, p, t.cookies_label);
+                                                        let ck_opts = vec![
+                                                            ("none".into(), t.no_cookies.into()),
+                                                            ("edge".into(), "Microsoft Edge".into()),
+                                                            ("chrome".into(), "Google Chrome".into()),
+                                                            ("firefox".into(), "Mozilla Firefox".into()),
+                                                            ("brave".into(), "Brave".into()),
+                                                            ("opera".into(), "Opera".into()),
+                                                        ];
+                                                        editorial_dropdown(
+                                                            ui,
+                                                            p,
+                                                            "dd_cookies",
+                                                            adv_inner_w,
+                                                            &mut self.cookies_browser,
+                                                            &ck_opts,
+                                                            &mut self.open_dropdown,
+                                                        );
+                                                        ui.add_space(7.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_space(4.0);
+                                                            ui.checkbox(&mut self.allow_playlist, t.playlist_full);
+                                                            if !self.is_audio {
+                                                                ui.add_space(14.0);
+                                                                ui.checkbox(&mut self.embed_subs, t.subtitles);
+                                                            }
+                                                        });
+                                                        ui.add_space(4.0);
+                                                    },
+                                                );
+                                            }
+                                        });
+
+                                    ui.add_space(12.0);
+
+                                    // Botón principal DESCARGAR AHORA (alineado exacto a full_w)
+                                    let confirm_t = ui.ctx().animate_value_with_time(
+                                        Id::new("dl_confirm_anim"),
+                                        if self.download_confirm_until.is_some() { 1.0_f32 } else { 0.0_f32 },
+                                        0.20,
+                                    );
+                                    let btn_fill = lerp_color(p.inv_bg, p.ok, confirm_t);
+                                    let btn_ink = lerp_color(p.inv_ink, Color32::from_rgb(5, 46, 22), confirm_t);
+                                    let dl_txt = if self.download_confirm_until.is_some() {
+                                        t.added_to_queue
+                                    } else {
+                                        t.download_now
+                                    };
+                                    let (dl_rect, dl_resp) = ui.allocate_exact_size(
+                                        Vec2::new(full_w, 38.0),
+                                        Sense::click(),
+                                    );
+                                    let hover_t = ui.ctx().animate_value_with_time(
+                                        Id::new("dl_hover_anim"),
+                                        if dl_resp.hovered() { 1.0_f32 } else { 0.0_f32 },
+                                        0.16,
+                                    );
+                                    let lift = if dl_resp.is_pointer_button_down_on() {
+                                        1.0
+                                    } else {
+                                        -1.0 * hover_t
+                                    };
+                                    let draw_rect = dl_rect.translate(Vec2::new(0.0, lift));
+                                    ui.painter().rect_filled(draw_rect, 2.0, btn_fill);
+                                    ui.painter().rect_stroke(
+                                        draw_rect,
+                                        2.0,
+                                        Stroke::new(1.0_f32, btn_fill),
+                                    );
+                                    let arrow_offset = hover_t * 2.0;
+                                    let font = egui::FontId::new(12.0, FontFamily::Monospace);
+                                    let galley = ui.painter().layout_no_wrap(
+                                        dl_txt.to_string(),
+                                        font.clone(),
+                                        btn_ink,
+                                    );
+                                    let total_w = galley.size().x + 18.0;
+                                    let start_x = draw_rect.center().x - total_w * 0.5;
+                                    ui.painter().text(
+                                        Pos2::new(start_x + 4.0, draw_rect.center().y + arrow_offset),
+                                        egui::Align2::CENTER_CENTER,
+                                        "↓",
+                                        font,
+                                        btn_ink,
+                                    );
+                                    ui.painter().galley(
+                                        Pos2::new(start_x + 16.0, draw_rect.center().y - galley.size().y * 0.5),
+                                        galley,
+                                        btn_ink,
+                                    );
+
+                                    if dl_resp.clicked() {
+                                        self.trigger_download();
+                                    }
+                                });
+                            });
+                        });
+
+                    // --- PANEL DERECHO: COLA DE DESCARGAS ---
+                    egui::Frame::none()
+                        .fill(p.bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .inner_margin(Margin::same(13.0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.vertical(|ui| {
+                            let right_content_w = right_outer - 28.0;
+                            ui.set_width(right_content_w);
+                            ui.set_min_height(inner_h);
+                            ui.set_max_height(inner_h);
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(t.downloads)
+                                        .family(FontFamily::Monospace)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.ink),
+                                );
+                                solid_tag(ui, p, &format!("{:02}", jobs.len()));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(t.clear)
+                                                    .family(FontFamily::Monospace)
+                                                    .size(9.5)
+                                                    .color(p.muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        clear_finished_jobs(&self.core);
+                                    }
+                                });
+                            });
+
+                            ui.add_space(5.0);
+                            let line_r = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 1.0));
+                            ui.painter().rect_filled(line_r, 0.0, p.border);
+                            ui.add_space(8.0);
+
+                            if jobs.is_empty() {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space((ui.available_height() * 0.30).max(24.0));
+                                    let bob = ((ui.ctx().input(|i| i.time) as f32) * 2.4).sin() * 2.5;
+                                    let (box_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                                    let anim_rect = box_rect.translate(Vec2::new(0.0, bob));
+                                    ui.painter().rect_stroke(
+                                        anim_rect,
+                                        2.0,
+                                        Stroke::new(1.0_f32, p.border),
+                                    );
+                                    ui.painter().text(
+                                        anim_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "↓",
+                                        egui::FontId::new(16.0, FontFamily::Monospace),
+                                        p.ink,
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(t.empty_title)
+                                            .family(FontFamily::Monospace)
+                                            .size(10.5)
+                                            .strong()
+                                            .color(p.ink),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(t.empty_sub).size(11.0).color(p.muted));
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("jobs_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for job in &jobs {
+                                            egui::Frame::none()
+                                                .fill(p.panel)
+                                                .stroke(Stroke::new(1.0_f32, p.border))
+                                                .inner_margin(Margin::same(9.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&job.title)
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(p.ink),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.add_space(3.0);
+                                                    ui.horizontal(|ui| {
+                                                        let badge = if job.is_audio {
+                                                            format!("{} · {}", t.audio_tag, job.format.to_uppercase())
+                                                        } else {
+                                                            let q = if job.quality == "best" {
+                                                                t.best_tag.to_string()
+                                                            } else {
+                                                                format!("{}P", job.quality)
+                                                            };
+                                                            format!("{q} · {}", job.format.to_uppercase())
+                                                        };
+                                                        solid_tag(ui, p, &badge);
+                                                        if !job.platform.is_empty() {
+                                                            outline_tag(ui, p, &job.platform.to_uppercase());
+                                                        }
+                                                    });
+
+                                                    ui.add_space(5.0);
+                                                    let active = matches!(
+                                                        job.status,
+                                                        JobStatus::Queued | JobStatus::Downloading | JobStatus::Processing
+                                                    );
+                                                    let done = job.status == JobStatus::Completed;
+                                                    let is_err = matches!(
+                                                        job.status,
+                                                        JobStatus::Error | JobStatus::Cancelled
+                                                    );
+                                                    draw_editorial_progress(
+                                                        ui,
+                                                        p,
+                                                        if done { 1.0 } else { job.progress },
+                                                        active,
+                                                        done,
+                                                        is_err,
+                                                    );
+
+                                                    ui.add_space(4.0);
+                                                    let st_text = match job.status {
+                                                        JobStatus::Queued => t.status_queued.to_string(),
+                                                        JobStatus::Downloading => {
+                                                            format!("{:.1}%", job.progress * 100.0)
+                                                        }
+                                                        JobStatus::Processing => "FFMPEG...".to_string(),
+                                                        JobStatus::Completed => t.status_done.to_string(),
+                                                        JobStatus::Cancelled => t.status_cancelled.to_string(),
+                                                        JobStatus::Error => t.status_error.to_string(),
+                                                    };
+                                                    let mut stats = Vec::new();
+                                                    if !job.size.is_empty() {
+                                                        stats.push(job.size.clone());
+                                                    }
+                                                    if !job.speed.is_empty() {
+                                                        stats.push(job.speed.clone());
+                                                    }
+                                                    if !job.eta.is_empty() {
+                                                        stats.push(format!("ETA {}", job.eta));
+                                                    }
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(st_text)
+                                                                .family(FontFamily::Monospace)
+                                                                .size(9.5)
+                                                                .color(p.muted),
+                                                        );
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            ui.label(
+                                                                RichText::new(stats.join(" · "))
+                                                                    .family(FontFamily::Monospace)
+                                                                    .size(9.5)
+                                                                    .color(p.muted),
+                                                            );
+                                                        });
+                                                    });
+
+                                                    if !job.error.is_empty() {
+                                                        ui.add_space(3.0);
+                                                        ui.label(
+                                                            RichText::new(&job.error)
+                                                                .size(10.5)
+                                                                .color(p.err),
+                                                        );
+                                                    }
+
+                                                    if active || done {
+                                                        ui.add_space(5.0);
+                                                        ui.horizontal(|ui| {
+                                                            if active
+                                                                && ui
+                                                                    .add(secondary_btn(t.cancel, p, 9.5))
+                                                                    .clicked()
+                                                            {
+                                                                cancel_job(&self.core, &job.id);
+                                                            }
+                                                            if done
+                                                                && ui
+                                                                    .add(primary_btn(t.show_file, p, 9.5))
+                                                                    .clicked()
+                                                            {
+                                                                let target = if job.file_path.is_empty() {
+                                                                    job.output_dir.as_str()
+                                                                } else {
+                                                                    job.file_path.as_str()
+                                                                };
+                                                                open_in_explorer(
+                                                                    target,
+                                                                    &self.core.default_download_dir,
+                                                                );
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                            ui.add_space(6.0);
+                                        }
+                                    });
                             }
-                        }
+                            });
+                        });
+                });
+            });
+
+        // ===== MODAL ACERCA DE (con animación suave de entrada/salida) =====
+        let about_t = ctx.animate_value_with_time(
+            Id::new("about_modal_anim"),
+            if self.show_about { 1.0_f32 } else { 0.0_f32 },
+            0.20,
+        );
+        if about_t > 0.01 {
+            let screen = ctx.screen_rect();
+            let alpha = (175.0 * about_t).round() as u8;
+            egui::Area::new(Id::new("about_backdrop"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let resp = ui.allocate_rect(screen, Sense::click());
+                    ui.painter()
+                        .rect_filled(screen, 0.0, Color32::from_black_alpha(alpha));
+                    if resp.clicked() {
+                        self.show_about = false;
+                        self.open_dropdown = None;
                     }
+                });
+
+            let slide_y = (1.0 - ease_out_cubic(about_t)) * 16.0;
+            egui::Window::new("about_modal")
+                .title_bar(false)
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, slide_y))
+                .fixed_size(Vec2::new(430.0, 0.0))
+                .frame(
+                    egui::Frame::none()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0_f32, p.border_strong))
+                        .inner_margin(Margin::same(16.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_opacity(about_t);
+                    ui.horizontal(|ui| {
+                        draw_monodrop_logo(ui, 34.0);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("MONODROP").size(15.0).strong().color(p.ink));
+                            ui.label(
+                                RichText::new(format!("{} {APP_VERSION}", t.version_prefix))
+                                    .family(FontFamily::Monospace)
+                                    .size(9.5)
+                                    .color(p.muted),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_square_btn(ui, p, "Cerrar", |painter, rect, fg| {
+                                let r = rect.shrink(9.5);
+                                let s = Stroke::new(1.8_f32, fg);
+                                painter.line_segment([r.left_top(), r.right_bottom()], s);
+                                painter.line_segment([r.right_top(), r.left_bottom()], s);
+                            }) {
+                                self.show_about = false;
+                                self.open_dropdown = None;
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(t.about_desc).size(11.5).color(p.muted));
+                    ui.add_space(10.0);
+
+                    // Selector de Idioma animado dentro de Acerca de
+                    egui::Frame::none()
+                        .fill(p.panel_alt)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(t.lang_label)
+                                        .family(FontFamily::Monospace)
+                                        .size(10.0)
+                                        .strong()
+                                        .color(p.muted),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mut lang_key = lang_to_code(self.settings.lang).to_string();
+                                    let prev_key = lang_key.clone();
+                                    let lang_opts: Vec<(String, String)> = Lang::ALL
+                                        .iter()
+                                        .map(|&l| (lang_to_code(l).to_string(), l.display_name().to_string()))
+                                        .collect();
+                                    editorial_dropdown(
+                                        ui,
+                                        p,
+                                        "dd_lang",
+                                        215.0,
+                                        &mut lang_key,
+                                        &lang_opts,
+                                        &mut self.open_dropdown,
+                                    );
+                                    if lang_key != prev_key {
+                                        self.settings.lang = code_to_lang(&lang_key);
+                                        save_settings(&self.settings);
+                                    }
+                                });
+                            });
+                        });
+
+                    ui.add_space(10.0);
+
+                    // Bloque de Actualizaciones
+                    egui::Frame::none()
+                        .fill(p.panel_alt)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .inner_margin(Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(t.updates_title)
+                                        .family(FontFamily::Monospace)
+                                        .size(10.0)
+                                        .strong()
+                                        .color(p.ink),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let lbl = if update_state.checking {
+                                        t.checking_updates
+                                    } else {
+                                        t.check_now
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !update_state.checking,
+                                            secondary_btn(lbl, p, 9.5),
+                                        )
+                                        .clicked()
+                                    {
+                                        let core = self.core.clone();
+                                        self.rt.spawn(async move { check_github_update(core).await });
+                                    }
+                                });
+                            });
+
+                            ui.add_space(6.0);
+                            let upd_msg = if let Some(err) = &update_state.error {
+                                err.clone()
+                            } else if update_state.update_available {
+                                format!("{} v{}", t.update_avail, update_state.latest_version)
+                            } else if update_state.checked {
+                                t.up_to_date.to_string()
+                            } else {
+                                t.update_hint.to_string()
+                            };
+                            ui.label(RichText::new(upd_msg).size(11.0).color(p.muted));
+
+                            if update_state.update_available && !update_state.release_notes.is_empty() {
+                                ui.add_space(6.0);
+                                egui::Frame::none()
+                                    .fill(p.panel)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .inner_margin(Margin::same(7.0))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .max_height(68.0)
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(&update_state.release_notes)
+                                                        .family(FontFamily::Monospace)
+                                                        .size(9.5)
+                                                        .color(p.ink),
+                                                );
+                                            });
+                                    });
+                            }
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if update_state.update_available && !update_state.installer_url.is_empty() {
+                                    if ui.add(primary_btn(t.install_update, p, 9.5)).clicked() {
+                                        open_url(&update_state.installer_url);
+                                    }
+                                }
+                                if ui.add(secondary_btn(t.view_github, p, 9.5)).clicked() {
+                                    let url = if !update_state.release_url.is_empty() {
+                                        update_state.release_url.clone()
+                                    } else {
+                                        format!("https://github.com/{GITHUB_REPO}/releases")
+                                    };
+                                    open_url(&url);
+                                }
+                            });
+                        });
+                });
+
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.show_about = false;
+            }
+        }
+
+        // ===== TOAST FLOTANTE ANIMADO =====
+        let toast_t = ctx.animate_value_with_time(
+            Id::new("toast_anim"),
+            if self.toast.is_some() { 1.0_f32 } else { 0.0_f32 },
+            0.18,
+        );
+        if toast_t > 0.01 {
+            if let Some((msg, _)) = &self.toast {
+                let y_off = -14.0 + (1.0 - ease_out_cubic(toast_t)) * 18.0;
+                egui::Area::new(Id::new("toast_area"))
+                    .order(egui::Order::Tooltip)
+                    .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, y_off))
+                    .show(ctx, |ui| {
+                        ui.set_opacity(toast_t);
+                        egui::Frame::none()
+                            .fill(p.inv_bg)
+                            .inner_margin(Margin::symmetric(14.0, 7.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(msg)
+                                        .family(FontFamily::Monospace)
+                                        .size(10.5)
+                                        .strong()
+                                        .color(p.inv_ink),
+                                );
+                            });
+                    });
+            }
+        }
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| ((x as f32) + ((y as f32) - (x as f32)) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+fn lang_to_code(l: Lang) -> &'static str {
+    match l {
+        Lang::Es => "es",
+        Lang::En => "en",
+        Lang::ZhCn => "zh-CN",
+        Lang::ZhTw => "zh-TW",
+        Lang::It => "it",
+        Lang::Fr => "fr",
+        Lang::Pt => "pt",
+        Lang::Ja => "ja",
+        Lang::De => "de",
+    }
+}
+
+fn code_to_lang(code: &str) -> Lang {
+    match code {
+        "en" => Lang::En,
+        "zh-CN" => Lang::ZhCn,
+        "zh-TW" => Lang::ZhTw,
+        "it" => Lang::It,
+        "fr" => Lang::Fr,
+        "pt" => Lang::Pt,
+        "ja" => Lang::Ja,
+        "de" => Lang::De,
+        _ => Lang::Es,
+    }
+}
+
+fn draw_rotating_chevron(painter: &egui::Painter, center: Pos2, open_t: f32, color: Color32) {
+    let angle = open_t * std::f32::consts::PI;
+    let rot = |v: Vec2| -> Pos2 {
+        let c = angle.cos();
+        let s = angle.sin();
+        center + Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
+    };
+    let stroke = Stroke::new(1.5_f32, color);
+    painter.line_segment([rot(Vec2::new(-4.0, -2.0)), rot(Vec2::new(0.0, 2.2))], stroke);
+    painter.line_segment([rot(Vec2::new(0.0, 2.2)), rot(Vec2::new(4.0, -2.0))], stroke);
+}
+
+fn editorial_dropdown(
+    ui: &mut Ui,
+    p: Palette,
+    id_str: &str,
+    width: f32,
+    selected: &mut String,
+    options: &[(String, String)],
+    open_dropdown: &mut Option<String>,
+) {
+    let is_open = open_dropdown.as_deref() == Some(id_str);
+    let anim_t = ui.ctx().animate_value_with_time(
+        Id::new(format!("{id_str}_anim")),
+        if is_open { 1.0_f32 } else { 0.0_f32 },
+        0.16,
+    );
+
+    let current_label = options
+        .iter()
+        .find(|(v, _)| v == selected)
+        .map(|(_, l)| l.as_str())
+        .unwrap_or(selected.as_str());
+
+    let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let hover_t = ui.ctx().animate_value_with_time(
+        Id::new(format!("{id_str}_hov")),
+        if btn_resp.hovered() || is_open { 1.0_f32 } else { 0.0_f32 },
+        0.14,
+    );
+
+    let border_col = lerp_color(p.border, p.ink, hover_t);
+    ui.painter().rect_filled(btn_rect, 2.0, p.panel_alt);
+    ui.painter()
+        .rect_stroke(btn_rect, 2.0, Stroke::new(1.0_f32, border_col));
+
+    let text_clip = Rect::from_min_max(
+        Pos2::new(btn_rect.left() + 8.0, btn_rect.top()),
+        Pos2::new(btn_rect.right() - 24.0, btn_rect.bottom()),
+    );
+    let font = egui::FontId::new(11.5, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(current_label.to_string(), font.clone(), p.ink);
+    ui.painter().with_clip_rect(text_clip).galley(
+        Pos2::new(btn_rect.left() + 8.0, btn_rect.center().y - galley.size().y * 0.5),
+        galley,
+        p.ink,
+    );
+
+    draw_rotating_chevron(
+        ui.painter(),
+        Pos2::new(btn_rect.right() - 12.0, btn_rect.center().y),
+        anim_t,
+        lerp_color(p.muted, p.ink, hover_t),
+    );
+
+    if btn_resp.clicked() {
+        if is_open {
+            *open_dropdown = None;
+        } else {
+            *open_dropdown = Some(id_str.to_string());
+        }
+    }
+
+    if anim_t > 0.01 {
+        let row_h = 26.0;
+        let max_h = ((options.len() as f32) * row_h + 6.0).min(190.0);
+        let cur_h = (max_h * ease_out_cubic(anim_t)).max(4.0);
+        let screen = ui.ctx().screen_rect();
+        let mut popup_pos = Pos2::new(btn_rect.left(), btn_rect.bottom() + 2.0);
+        if popup_pos.y + max_h > screen.bottom() - 8.0 {
+            popup_pos.y = (btn_rect.top() - cur_h - 2.0).max(8.0);
+        }
+
+        let area_resp = egui::Area::new(Id::new(format!("{id_str}_popup")))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(popup_pos)
+            .show(ui.ctx(), |ui| {
+                ui.set_opacity(anim_t);
+                egui::Frame::none()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                    .inner_margin(Margin::same(3.0))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 8.0);
+                        ui.set_max_height(cur_h);
+                        egui::ScrollArea::vertical()
+                            .id_salt(format!("{id_str}_scroll"))
+                            .max_height(cur_h)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                for (val, label) in options {
+                                    let is_sel = val == selected;
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), row_h - 2.0),
+                                        Sense::click(),
+                                    );
+                                    let bg = if is_sel {
+                                        p.inv_bg
+                                    } else if resp.hovered() {
+                                        p.panel_alt
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let fg = if is_sel { p.inv_ink } else { p.ink };
+                                    ui.painter().rect_filled(r, 1.0, bg);
+                                    let g = ui
+                                        .painter()
+                                        .layout_no_wrap(label.clone(), font.clone(), fg);
+                                    ui.painter().with_clip_rect(r.shrink2(Vec2::new(6.0, 0.0))).galley(
+                                        Pos2::new(r.left() + 6.0, r.center().y - g.size().y * 0.5),
+                                        g,
+                                        fg,
+                                    );
+                                    if resp.clicked() {
+                                        *selected = val.clone();
+                                        *open_dropdown = None;
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        // Cerrar al hacer clic fuera del dropdown
+        if is_open && ui.ctx().input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                if !btn_rect.contains(pos) && !area_resp.response.rect.contains(pos) {
+                    *open_dropdown = None;
                 }
             }
         }
-    });
+    }
+}
 
-    let err_task = tokio::spawn(async move {
-        let mut collected = String::new();
-        if let Some(err) = stderr {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                collected.push_str(&line);
-                collected.push('\n');
-            }
-        }
-        collected
-    });
+fn draw_monodrop_logo(ui: &mut Ui, size: f32) {
+    let (base_rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let hov = ui.ctx().animate_value_with_time(
+        Id::new(format!("logo_hov_{:?}", base_rect.min)),
+        if resp.hovered() { 1.0_f32 } else { 0.0_f32 },
+        0.18,
+    );
+    let rect = base_rect.translate(Vec2::new(0.0, -1.5 * hov));
+    let painter = ui.painter();
+    let r = size * 0.25;
+    painter.rect_filled(rect, Rounding::same(r), Color32::from_rgb(18, 18, 18));
+    painter.rect_stroke(
+        rect.shrink(0.8),
+        Rounding::same(r),
+        Stroke::new(1.4_f32, Color32::from_rgb(245, 245, 242)),
+    );
 
-    let status = tokio::select! {
-        res = child.wait() => res,
-        _ = cancel_notify.notified() => {
-            let _ = child.kill().await;
-            child.wait().await
-        }
+    let fg = Color32::from_rgb(245, 245, 242);
+    let cx = rect.center().x;
+    let y0 = rect.top();
+    let x0 = rect.left();
+    let arrow_dy = hov * 1.6;
+
+    // Flecha redondeada con micro-rebote en hover
+    let stroke = Stroke::new((size * 0.085).max(1.8), fg);
+    painter.line_segment(
+        [
+            Pos2::new(cx, y0 + size * 0.26 + arrow_dy),
+            Pos2::new(cx, y0 + size * 0.58 + arrow_dy),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(x0 + size * 0.34, y0 + size * 0.46 + arrow_dy),
+            Pos2::new(cx, y0 + size * 0.60 + arrow_dy),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(x0 + size * 0.66, y0 + size * 0.46 + arrow_dy),
+            Pos2::new(cx, y0 + size * 0.60 + arrow_dy),
+        ],
+        stroke,
+    );
+    // Bandeja en U
+    let tray = Stroke::new((size * 0.078).max(1.6), fg);
+    let lx = x0 + size * 0.27;
+    let rx = x0 + size * 0.73;
+    let ty = y0 + size * 0.65;
+    let by = y0 + size * 0.75;
+    painter.line_segment([Pos2::new(lx, ty), Pos2::new(lx, by)], tray);
+    painter.line_segment([Pos2::new(lx, by), Pos2::new(rx, by)], tray);
+    painter.line_segment([Pos2::new(rx, by), Pos2::new(rx, ty)], tray);
+}
+
+fn draw_status_pill(
+    ui: &mut Ui,
+    p: Palette,
+    text: &str,
+    dot_col: Color32,
+    border_col: Color32,
+    text_col: Color32,
+) {
+    let font = egui::FontId::new(10.0, FontFamily::Monospace);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, text_col);
+    let total_w = galley.size().x + 30.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 30.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, p.panel);
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, border_col));
+
+    let dot_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Vec2::splat(6.0),
+    );
+    painter.rect_filled(dot_rect, 0.0, dot_col);
+    painter.galley(
+        Pos2::new(rect.left() + 22.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_col,
+    );
+}
+
+fn draw_sliding_segmented(
+    ui: &mut Ui,
+    p: Palette,
+    is_audio: &mut bool,
+    left_label: &str,
+    right_label: &str,
+) {
+    let w = ui.available_width();
+    let gap = 8.0;
+    let btn_w = (w - gap) * 0.5;
+    let h = 34.0;
+
+    let anim_audio = ui.ctx().animate_value_with_time(
+        Id::new("mode_toggle_anim"),
+        if *is_audio { 1.0_f32 } else { 0.0_f32 },
+        0.18,
+    );
+
+    let mix_color = |a: Color32, b: Color32, t: f32| -> Color32 {
+        let m = |x: u8, y: u8| ((x as f32) + ((y as f32) - (x as f32)) * t).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
     };
-    let _ = out_task.await;
-    let stderr_text = err_task.await.unwrap_or_default();
 
-    state.job_cancels.lock().await.remove(&job_id);
-    let was_cancelled = state
-        .cancelled_jobs
-        .lock()
-        .await
-        .remove(&job_id)
-        .unwrap_or(false);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
 
-    if let Some(j) = state.jobs.write().await.get_mut(&job_id) {
-        if was_cancelled {
-            j.status = "cancelled".into();
-        } else if status.map(|s| s.success()).unwrap_or(false) {
-            j.status = "completed".into();
-            j.progress = 100.0;
-            j.speed.clear();
-            j.eta = "00:00".into();
+        // Botón izquierdo: VIDEO + AUDIO
+        let left_active = 1.0 - anim_audio;
+        let (l_rect, l_resp) = ui.allocate_exact_size(Vec2::new(btn_w, h), Sense::click());
+        let l_bg = mix_color(p.panel_alt, p.inv_bg, left_active);
+        let l_fg = mix_color(p.muted, p.inv_ink, left_active);
+        let l_border = if l_resp.hovered() || !*is_audio {
+            p.ink
         } else {
-            j.status = "error".into();
-            let cleaned = clean_error(&stderr_text);
-            j.error = if cleaned.is_empty() {
-                "La descarga fallo.".into()
-            } else {
-                cleaned
-            };
+            p.border_strong
+        };
+        ui.painter().rect_filled(l_rect, 2.0, l_bg);
+        ui.painter().rect_stroke(l_rect, 2.0, Stroke::new(1.0_f32, l_border));
+        ui.painter().text(
+            l_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            left_label,
+            egui::FontId::new(11.0, FontFamily::Monospace),
+            l_fg,
+        );
+        if l_resp.clicked() {
+            *is_audio = false;
         }
-    }
-}
 
-async fn api_jobs(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let order = state.job_order.read().await;
-    let jobs = state.jobs.read().await;
-    let list: Vec<DownloadJob> = order
-        .iter()
-        .filter_map(|id| jobs.get(id).cloned())
-        .collect();
-    Json(json!({ "ok": true, "jobs": list }))
-}
-
-async fn api_cancel_job(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<CancelReq>,
-) -> Json<Value> {
-    state
-        .cancelled_jobs
-        .lock()
-        .await
-        .insert(req.id.clone(), true);
-
-    if let Some(j) = state.jobs.write().await.get_mut(&req.id) {
-        j.status = "cancelled".into();
-    }
-
-    if let Some(notify) = state.job_cancels.lock().await.get(&req.id).cloned() {
-        notify.notify_one();
-    }
-
-    Json(json!({ "ok": true }))
-}
-
-async fn api_clear_jobs(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut order = state.job_order.write().await;
-    let mut jobs = state.jobs.write().await;
-    let mut keep = Vec::new();
-    for id in order.iter() {
-        let active = jobs
-            .get(id)
-            .map(|j| matches!(j.status.as_str(), "queued" | "downloading" | "processing"))
-            .unwrap_or(false);
-        if active {
-            keep.push(id.clone());
+        // Botón derecho: SOLO AUDIO
+        let right_active = anim_audio;
+        let (r_rect, r_resp) = ui.allocate_exact_size(Vec2::new(btn_w, h), Sense::click());
+        let r_bg = mix_color(p.panel_alt, p.inv_bg, right_active);
+        let r_fg = mix_color(p.muted, p.inv_ink, right_active);
+        let r_border = if r_resp.hovered() || *is_audio {
+            p.ink
         } else {
-            jobs.remove(id);
-        }
-    }
-    *order = keep;
-    Json(json!({ "ok": true }))
-}
-
-async fn api_pick_folder(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<FolderReq>,
-) -> Json<Value> {
-    let initial = if !req.current.trim().is_empty() && Path::new(&req.current).exists() {
-        PathBuf::from(req.current)
-    } else {
-        state.default_download_dir.clone()
-    };
-
-    let selected = tokio::task::spawn_blocking(move || {
-        rfd::FileDialog::new()
-            .set_title("Selecciona la carpeta de descargas de MonoDrop")
-            .set_directory(initial)
-            .pick_folder()
-            .map(|p| p.to_string_lossy().to_string())
-    })
-    .await
-    .ok()
-    .flatten();
-
-    Json(json!({ "ok": true, "path": selected }))
-}
-
-async fn api_open_folder(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<FolderReq>,
-) -> Json<Value> {
-    let target = if req.path.trim().is_empty() {
-        state.default_download_dir.clone()
-    } else {
-        PathBuf::from(req.path.trim())
-    };
-
-    #[cfg(windows)]
-    {
-        if target.is_file() {
-            let _ = std::process::Command::new("explorer.exe")
-                .arg(format!("/select,{}", target.to_string_lossy()))
-                .spawn();
-        } else {
-            let dir = if target.is_dir() {
-                target
-            } else {
-                let _ = fs::create_dir_all(&state.default_download_dir);
-                state.default_download_dir.clone()
-            };
-            let _ = std::process::Command::new("explorer.exe")
-                .arg(dir)
-                .spawn();
-        }
-    }
-
-    Json(json!({ "ok": true }))
-}
-
-async fn api_about(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let configured = !GITHUB_REPO.is_empty() && !GITHUB_REPO.starts_with("TU_USUARIO/");
-    let repo_url = if configured {
-        format!("https://github.com/{GITHUB_REPO}")
-    } else {
-        String::new()
-    };
-    let releases_url = if configured {
-        format!("https://github.com/{GITHUB_REPO}/releases")
-    } else {
-        String::new()
-    };
-
-    Json(json!({
-        "ok": true,
-        "name": "MonoDrop",
-        "version": APP_VERSION,
-        "description": "Descargador universal minimalista de video y audio para mas de 1,800 sitios y redes sociales.",
-        "stack": "Rust · WebView2 · yt-dlp · FFmpeg",
-        "repo": GITHUB_REPO,
-        "repoConfigured": configured,
-        "repoUrl": repo_url,
-        "releasesUrl": releases_url,
-        "ytDlpInstalled": state.ytdlp_path().is_some(),
-        "ffmpegInstalled": state.ffmpeg_path().is_some()
-    }))
-}
-
-async fn api_check_update() -> Json<Value> {
-    if GITHUB_REPO.is_empty() || GITHUB_REPO.starts_with("TU_USUARIO/") {
-        return Json(json!({
-            "ok": true,
-            "configured": false,
-            "updateAvailable": false,
-            "currentVersion": APP_VERSION,
-            "message": "Configura tu repositorio de GitHub (GITHUB_REPO en src/main.rs) antes de publicar para activar las actualizaciones automaticas."
-        }));
-    }
-
-    let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    let client = match reqwest::Client::builder()
-        .user_agent(format!("MonoDrop/{APP_VERSION}"))
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
-    };
-
-    let resp = match client.get(&api_url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return Json(json!({
-                "ok": false,
-                "error": format!("No se pudo conectar con GitHub: {e}")
-            }))
-        }
-    };
-
-    if !resp.status().is_success() {
-        return Json(json!({
-            "ok": false,
-            "error": format!("GitHub respondio con estado {}. Verifica que exista al menos un Release publicado.", resp.status())
-        }));
-    }
-
-    let body_text = match resp.text().await {
-        Ok(t) => t,
-        Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
-    };
-    let data: Value = match serde_json::from_str(&body_text) {
-        Ok(v) => v,
-        Err(e) => return Json(json!({ "ok": false, "error": e.to_string() })),
-    };
-
-    let tag = data
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(APP_VERSION);
-    let latest_version = tag.trim_start_matches(['v', 'V']);
-    let release_notes = data
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let release_url = data
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let mut installer_url = String::new();
-    if let Some(assets) = data.get("assets").and_then(|v| v.as_array()) {
-        for asset in assets {
-            let name = asset
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let dl = asset
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if name.ends_with(".exe") && !dl.is_empty() {
-                installer_url = dl.to_string();
-                if name.contains("install") || name.contains("setup") {
-                    break;
-                }
-            }
-        }
-    }
-
-    let update_available = is_newer_version(latest_version, APP_VERSION);
-
-    Json(json!({
-        "ok": true,
-        "configured": true,
-        "updateAvailable": update_available,
-        "currentVersion": APP_VERSION,
-        "latestVersion": latest_version,
-        "releaseNotes": release_notes,
-        "releaseUrl": release_url,
-        "installerUrl": installer_url
-    }))
-}
-
-async fn api_install_update(Json(req): Json<InstallUpdateReq>) -> Json<Value> {
-    let url = req.installer_url.trim();
-    if !url.starts_with("https://") {
-        return Json(json!({ "ok": false, "error": "URL de instalador no valida." }));
-    }
-
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(url)
-            .spawn();
-    }
-
-    Json(json!({ "ok": true }))
-}
-
-async fn api_open_url(Json(req): Json<OpenUrlReq>) -> Json<Value> {
-    let url = req.url.trim();
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Json(json!({ "ok": false, "error": "URL invalida." }));
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(url)
-            .spawn();
-    }
-    Json(json!({ "ok": true }))
-}
-
-fn is_newer_version(latest: &str, current: &str) -> bool {
-    let parse = |s: &str| -> Vec<u64> {
-        s.split('.')
-            .map(|p| {
-                p.chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-                    .parse::<u64>()
-                    .unwrap_or(0)
-            })
-            .collect()
-    };
-    let l = parse(latest);
-    let c = parse(current);
-    let max_len = l.len().max(c.len());
-    for i in 0..max_len {
-        let lv = *l.get(i).unwrap_or(&0);
-        let cv = *c.get(i).unwrap_or(&0);
-        if lv > cv {
-            return true;
-        }
-        if lv < cv {
-            return false;
-        }
-    }
-    false
-}
-
-async fn api_shutdown(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let notify = state.shutdown.clone();
-    let proxy = state.ui_proxy.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-        notify.notify_one();
-        if let Some(p) = proxy {
-            let _ = p.send_event(UserEvent::Quit);
+            p.border_strong
+        };
+        ui.painter().rect_filled(r_rect, 2.0, r_bg);
+        ui.painter().rect_stroke(r_rect, 2.0, Stroke::new(1.0_f32, r_border));
+        ui.painter().text(
+            r_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            right_label,
+            egui::FontId::new(11.0, FontFamily::Monospace),
+            r_fg,
+        );
+        if r_resp.clicked() {
+            *is_audio = true;
         }
     });
-    Json(json!({ "ok": true }))
 }
 
-fn clean_error(raw: &str) -> String {
-    let lines: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.to_ascii_uppercase().starts_with("WARNING:"))
-        .collect();
+fn draw_editorial_progress(
+    ui: &mut Ui,
+    p: Palette,
+    progress: f32,
+    active: bool,
+    done: bool,
+    is_err: bool,
+) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 7.0), Sense::hover());
+    let painter = ui.painter();
 
-    let picked = lines
-        .iter()
-        .rev()
-        .find(|l| l.contains("ERROR:"))
-        .or_else(|| lines.last())
-        .copied()
-        .unwrap_or("");
+    painter.rect_filled(rect, 0.0, p.panel_alt);
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, p.border));
 
-    picked.replace("ERROR:", "").trim().to_string()
-}
-
-fn format_duration(seconds: f64) -> String {
-    if seconds <= 0.0 {
-        return String::new();
+    let fill_w = (rect.width() * progress.clamp(0.0, 1.0)).max(if active { 4.0 } else { 0.0 });
+    if fill_w <= 0.0 {
+        return;
     }
-    let total = seconds as u64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
+    let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+    let color = if done {
+        p.ok
+    } else if is_err {
+        p.err
     } else {
-        format!("{m}:{s:02}")
+        p.ink
+    };
+
+    if active {
+        let clipped = painter.with_clip_rect(fill_rect);
+        let time = ui.ctx().input(|i| i.time) as f32;
+        let offset = (time * 32.0) % 14.0;
+        let mut x = fill_rect.left() - 14.0 + offset;
+        while x < fill_rect.right() + 14.0 {
+            clipped.line_segment(
+                [
+                    Pos2::new(x, fill_rect.bottom()),
+                    Pos2::new(x + 7.0, fill_rect.top()),
+                ],
+                Stroke::new(4.0_f32, color),
+            );
+            x += 14.0;
+        }
+    } else {
+        painter.rect_filled(fill_rect, 0.0, color);
     }
 }
 
-fn format_bytes(mut bytes: f64) -> String {
-    let units = ["B", "KB", "MB", "GB"];
-    let mut idx = 0;
-    while bytes >= 1024.0 && idx < units.len() - 1 {
-        bytes /= 1024.0;
-        idx += 1;
+fn icon_square_btn<F>(ui: &mut Ui, p: Palette, tooltip: &str, draw: F) -> bool
+where
+    F: FnOnce(&egui::Painter, Rect, Color32),
+{
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let hov = ui.ctx().animate_value_with_time(
+        Id::new(format!("icon_hov_{tooltip}")),
+        if resp.hovered() { 1.0_f32 } else { 0.0_f32 },
+        0.14,
+    );
+    let bg = lerp_color(p.panel, p.inv_bg, hov);
+    let fg = lerp_color(p.ink, p.inv_ink, hov);
+    let border = lerp_color(p.border, p.inv_bg, hov);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, bg);
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, border));
+    draw(painter, rect, fg);
+    resp.on_hover_text(tooltip).clicked()
+}
+
+fn primary_btn(text: &str, p: Palette, size: f32) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(text.to_string())
+            .family(FontFamily::Monospace)
+            .size(size)
+            .strong()
+            .color(p.inv_ink),
+    )
+    .fill(p.inv_bg)
+    .stroke(Stroke::new(1.0_f32, p.inv_bg))
+    .rounding(Rounding::same(2.0))
+}
+
+fn secondary_btn(text: &str, p: Palette, size: f32) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(text.to_string())
+            .family(FontFamily::Monospace)
+            .size(size)
+            .strong()
+            .color(p.ink),
+    )
+    .fill(p.panel_alt)
+    .stroke(Stroke::new(1.0_f32, p.border))
+    .rounding(Rounding::same(2.0))
+}
+
+fn mono_label(ui: &mut Ui, p: Palette, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .family(FontFamily::Monospace)
+            .size(9.5)
+            .strong()
+            .color(p.muted),
+    );
+    ui.add_space(2.0);
+}
+
+fn solid_tag(ui: &mut Ui, p: Palette, text: &str) {
+    egui::Frame::none()
+        .fill(p.inv_bg)
+        .inner_margin(Margin::symmetric(5.0, 1.5))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .family(FontFamily::Monospace)
+                    .size(9.0)
+                    .strong()
+                    .color(p.inv_ink),
+            );
+        });
+}
+
+fn outline_tag(ui: &mut Ui, p: Palette, text: &str) {
+    egui::Frame::none()
+        .stroke(Stroke::new(1.0_f32, p.border_strong))
+        .inner_margin(Margin::symmetric(5.0, 1.5))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .family(FontFamily::Monospace)
+                    .size(9.0)
+                    .strong()
+                    .color(p.ink),
+            );
+        });
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    // Cargar fuentes nativas de Windows (incluyendo CJK para Chino y Japonés)
+    let sans_candidates = [
+        ("segoe_ui", r"C:\Windows\Fonts\segoeui.ttf"),
+        ("msyh", r"C:\Windows\Fonts\msyh.ttc"),
+        ("yu_gothic", r"C:\Windows\Fonts\YuGothR.ttc"),
+        ("meiryo", r"C:\Windows\Fonts\meiryo.ttc"),
+    ];
+    let mono_candidates = [
+        ("consolas", r"C:\Windows\Fonts\consola.ttf"),
+        ("msyh_mono", r"C:\Windows\Fonts\msyh.ttc"),
+    ];
+
+    for (name, path) in sans_candidates {
+        if let Ok(bytes) = fs::read(path) {
+            fonts.font_data.insert(name.into(), FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push(name.into());
+        }
     }
-    format!("{bytes:.1} {}", units[idx])
+    // Priorizar Segoe UI antes del default de egui si existe
+    if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+        if let Some(pos) = fam.iter().position(|n| n == "segoe_ui") {
+            let item = fam.remove(pos);
+            fam.insert(0, item);
+        }
+    }
+
+    for (name, path) in mono_candidates {
+        if let Ok(bytes) = fs::read(path) {
+            fonts.font_data.insert(name.into(), FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push(name.into());
+        }
+    }
+    if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
+        if let Some(pos) = fam.iter().position(|n| n == "consolas") {
+            let item = fam.remove(pos);
+            fam.insert(0, item);
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn main() -> eframe::Result<()> {
+    let icon = egui::IconData {
+        rgba: WINDOW_ICON_RGBA.to_vec(),
+        width: 64,
+        height: 64,
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("MonoDrop")
+            .with_inner_size([960.0, 540.0])
+            .with_min_inner_size([760.0, 460.0])
+            .with_icon(icon),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "MonoDrop",
+        options,
+        Box::new(|cc| Ok(Box::new(MonoDropApp::new(cc)))),
+    )
 }
