@@ -144,8 +144,11 @@ pub struct Strings {
     pub preset_applied: &'static str,
     pub show_presets: &'static str,
     pub mute_video: &'static str,
+    pub cookies_file_btn: &'static str,
+    pub search_placeholder: &'static str,
 }
 
+/// Devuelve la tabla de traducciones estática correspondiente al idioma activo.
 pub fn tr(lang: Lang) -> &'static Strings {
     match lang {
         Lang::Es => &ES,
@@ -262,6 +265,8 @@ static ES: Strings = Strings {
     preset_applied: "PRESET APLICADO",
     show_presets: "Mostrar barra de presets",
     mute_video: "Descargar sin audio (solo video)",
+    cookies_file_btn: "COOKIES.TXT",
+    search_placeholder: "Buscar en descargas...",
 };
 
 static EN: Strings = Strings {
@@ -366,6 +371,8 @@ static EN: Strings = Strings {
     preset_applied: "PRESET APPLIED",
     show_presets: "Show quick presets bar",
     mute_video: "Download without audio (video only)",
+    cookies_file_btn: "COOKIES.TXT",
+    search_placeholder: "Search downloads...",
 };
 
 static ZH_CN: Strings = Strings {
@@ -470,6 +477,8 @@ static ZH_CN: Strings = Strings {
     preset_applied: "已应用预设",
     show_presets: "显示快捷预设栏",
     mute_video: "无音频下载（仅视频）",
+    cookies_file_btn: "COOKIES.TXT",
+    search_placeholder: "搜索下载记录...",
 };
 
 static ZH_TW: Strings = Strings {
@@ -574,6 +583,8 @@ static ZH_TW: Strings = Strings {
     preset_applied: "已套用預設",
     show_presets: "顯示快捷預設列",
     mute_video: "無音訊下載（僅影片）",
+    cookies_file_btn: "COOKIES.TXT",
+    search_placeholder: "搜尋下載紀錄...",
 };
 
 static IT: Strings = Strings {
@@ -680,6 +691,8 @@ static IT: Strings = Strings {
     preset_applied: "PRESET APPLICATO",
     show_presets: "Mostra barra preset",
     mute_video: "Scarica senza audio (solo video)",
+    cookies_file_btn: "COOKIES.TXT",
+    search_placeholder: "Cerca nei download...",
 };
 
 static FR: Strings = Strings {
@@ -784,6 +797,8 @@ static FR: Strings = Strings {
     preset_applied: "PRÉRÉGLAGE APPLIQUÉ",
     show_presets: "Afficher la barre de préréglages",
     mute_video: "Télécharger sans audio (vidéo seule)",
+    cookies_file_btn: "COOKIES.TXT",
+    search_placeholder: "Rechercher...",
 };
 
 static PT: Strings = Strings {
@@ -888,6 +903,8 @@ static PT: Strings = Strings {
     preset_applied: "PRESET APLICADO",
     show_presets: "Mostrar barra de presets",
     mute_video: "Baixar sem áudio (somente vídeo)",
+    cookies_file_btn: "COOKIES.TXT",
+    search_placeholder: "Buscar nos downloads...",
 };
 
 static JA: Strings = Strings {
@@ -992,6 +1009,8 @@ static JA: Strings = Strings {
     preset_applied: "プリセットを適用",
     show_presets: "プリセットバーを表示",
     mute_video: "音声なしでダウンロード（動画のみ）",
+    cookies_file_btn: "COOKIES.TXT",
+    search_placeholder: "ダウンロードを検索...",
 };
 
 static DE: Strings = Strings {
@@ -1096,6 +1115,8 @@ static DE: Strings = Strings {
     preset_applied: "PRESET ANGEWENDET",
     show_presets: "Preset-Leiste anzeigen",
     mute_video: "Ohne Audio herunterladen (nur Video)",
+    cookies_file_btn: "COOKIES.TXT",
+    search_placeholder: "Downloads durchsuchen...",
 };
 
 #[cfg(test)]

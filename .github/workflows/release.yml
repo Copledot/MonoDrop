@@ -30,6 +30,18 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive -Path target\release\monodrop.exe -DestinationPath dist\MonoDrop-windows-x64-portable.zip -Force
 
+      - name: Download bundled yt-dlp and FFmpeg for installer
+        shell: pwsh
+        run: |
+          $binDir = Join-Path (Split-Path -Parent (Get-Location)) "bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile (Join-Path $binDir "yt-dlp.exe")
+          $ffZip = Join-Path $env:TEMP "ffmpeg-essentials.zip"
+          $ffOut = Join-Path $env:TEMP "ffmpeg-extract"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip
+          Expand-Archive -Path $ffZip -DestinationPath $ffOut -Force
+          Get-ChildItem -Path $ffOut -Recurse -Include "ffmpeg.exe","ffprobe.exe" | ForEach-Object { Copy-Item $_.FullName -Destination $binDir -Force }
+
       - name: Build Inno Setup installer
         shell: pwsh
         run: |

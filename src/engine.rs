@@ -8,8 +8,8 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
     },
 };
 use tokio::{
@@ -17,13 +17,82 @@ use tokio::{
     process::Command,
     sync::Notify,
 };
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
+/// Versión de la aplicación tomada directamente de `Cargo.toml`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Repositorio oficial usado para comprobar nuevas versiones y notas de release.
 pub const GITHUB_REPO: &str = "Copledot/MonoDrop";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Recupera el guard de un `Mutex` aunque otro hilo haya entrado en pánico,
+/// evitando caídas en cascada en la UI o el motor de descargas.
+pub fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Escribe un archivo de texto de forma atómica (`*.tmp` + `rename`) para
+/// evitar corrupción de `settings.json` o `history.json` ante cierres bruscos.
+pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, contents)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        // En Windows `rename` puede fallar si el destino está brevemente bloqueado;
+        // respaldar con escritura directa y limpiar temporal.
+        warn!("atomic rename fallback for {}: {err}", path.display());
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, contents)?;
+    }
+    Ok(())
+}
+
+/// Valida que una URL use esquema HTTP/HTTPS y no pueda interpretarse como flag de CLI.
+pub fn is_valid_http_url(url: &str) -> bool {
+    let u = url.trim();
+    (u.starts_with("http://") || u.starts_with("https://"))
+        && !u.contains('\n')
+        && !u.contains('\r')
+        && u.len() > 10
+}
+
+/// Valida que un proxy opcional use un esquema de red soportado por `yt-dlp`.
+pub fn is_valid_proxy_url(proxy: &str) -> bool {
+    let p = proxy.trim();
+    p.is_empty()
+        || p.starts_with("http://")
+        || p.starts_with("https://")
+        || p.starts_with("socks4://")
+        || p.starts_with("socks5://")
+        || p.starts_with("socks5h://")
+}
+
+fn progress_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+~?(\S+))?(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn dest_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\[(?:download|Merger|ExtractAudio)\]\s+(?:Destination:\s+|Merging formats into\s+"?)(.+?)"?$"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
 
 #[derive(Debug, Clone)]
 pub struct QualityOption {
@@ -70,6 +139,8 @@ pub struct DownloadJob {
     pub output_dir: String,
     #[serde(default)]
     pub cookies_browser: String,
+    #[serde(default)]
+    pub cookies_file: String,
     #[serde(default)]
     pub allow_playlist: bool,
     #[serde(default)]
@@ -136,7 +207,12 @@ pub struct SharedCore {
     pub user_bin_dir: PathBuf,
     pub default_download_dir: PathBuf,
     pub history_path: PathBuf,
+    /// Historial y cola activa de descargas compartida con la UI.
     pub jobs: Mutex<Vec<DownloadJob>>,
+    /// Revisión monotónica para evitar clonar `jobs` en frames sin cambios.
+    pub jobs_rev: AtomicU64,
+    /// Cliente HTTP compartido para reutilizar conexiones TLS y reducir RAM.
+    pub http: reqwest::Client,
     pub job_stops: Mutex<HashMap<String, Arc<Notify>>>,
     stop_reasons: Mutex<HashMap<String, StopReason>>,
     pub max_concurrent: AtomicUsize,
@@ -150,6 +226,7 @@ pub struct SharedCore {
 }
 
 impl SharedCore {
+    /// Inicializa el núcleo compartido, restaura el historial previo y prepara rutas locales.
     pub fn new() -> Arc<Self> {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -161,7 +238,12 @@ impl SharedCore {
             .unwrap_or_else(|| exe_dir.clone())
             .join("MonoDrop");
         let user_bin_dir = local_dir.join("bin");
-        let _ = fs::create_dir_all(&user_bin_dir);
+        if let Err(err) = fs::create_dir_all(&user_bin_dir) {
+            warn!(
+                "failed creating user bin dir {}: {err}",
+                user_bin_dir.display()
+            );
+        }
 
         let history_path = local_dir.join("history.json");
         let initial_jobs = load_history_from(&history_path);
@@ -178,12 +260,20 @@ impl SharedCore {
             fallback
         };
 
+        let http = reqwest::Client::builder()
+            .user_agent(format!("MonoDrop/{APP_VERSION}"))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Arc::new(Self {
             exe_bin_dir,
             user_bin_dir,
             default_download_dir,
             history_path,
             jobs: Mutex::new(initial_jobs),
+            jobs_rev: AtomicU64::new(1),
+            http,
             job_stops: Mutex::new(HashMap::new()),
             stop_reasons: Mutex::new(HashMap::new()),
             max_concurrent: AtomicUsize::new(2),
@@ -197,18 +287,31 @@ impl SharedCore {
         })
     }
 
+    /// Incrementa la revisión de la cola para que la UI refresque su caché local.
+    pub fn bump_jobs_rev(&self) {
+        self.jobs_rev.fetch_add(1, Ordering::Release);
+    }
+
+    /// Devuelve la revisión actual de la cola de descargas.
+    pub fn jobs_revision(&self) -> u64 {
+        self.jobs_rev.load(Ordering::Acquire)
+    }
+
+    /// Actualiza el límite de descargas simultáneas (1..=3) y despierta trabajos en espera.
     pub fn set_max_concurrent(&self, n: u8) {
         self.max_concurrent
             .store((n as usize).clamp(1, 3), Ordering::Relaxed);
         self.slot_notify.notify_waiters();
     }
 
+    /// Activa o desactiva la notificación nativa del sistema al finalizar una descarga.
     pub fn set_notify_on_complete(&self, enabled: bool) {
         self.notify_on_complete.store(enabled, Ordering::Relaxed);
     }
 
+    /// Persiste el historial de descargas de forma atómica en disco.
     pub fn persist_history(&self) {
-        let snapshot = self.jobs.lock().unwrap().clone();
+        let snapshot = lock_unpoisoned(&self.jobs).clone();
         save_history_to(&self.history_path, &snapshot);
     }
 
@@ -263,19 +366,22 @@ fn load_history_from(path: &Path) -> Vec<DownloadJob> {
 }
 
 fn save_history_to(path: &Path, jobs: &[DownloadJob]) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    // Limitar historial a los últimos 100 elementos para mantenerlo ágil
-    let trimmed = if jobs.len() > 100 { &jobs[..100] } else { jobs };
-    if let Ok(json) = serde_json::to_string_pretty(trimmed) {
-        let _ = fs::write(path, json);
+    // Limitar historial a los últimos 150 elementos para mantenerlo ágil
+    let trimmed = if jobs.len() > 150 { &jobs[..150] } else { jobs };
+    match serde_json::to_string_pretty(trimmed) {
+        Ok(json) => {
+            if let Err(err) = write_atomic(path, &json) {
+                warn!("failed persisting history to {}: {err}", path.display());
+            }
+        }
+        Err(err) => warn!("failed serializing history: {err}"),
     }
 }
 
+/// Descarga o actualiza `yt-dlp.exe` y `ffmpeg.exe` en la carpeta local del usuario.
 pub async fn run_setup_tools(core: Arc<SharedCore>, force_update_ytdlp: bool) {
     {
-        let mut s = core.setup.lock().unwrap();
+        let mut s = lock_unpoisoned(&core.setup);
         if s.running {
             return;
         }
@@ -286,19 +392,17 @@ pub async fn run_setup_tools(core: Arc<SharedCore>, force_update_ytdlp: bool) {
     }
 
     let result: Result<(), String> = async {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("MonoDrop/{APP_VERSION}"))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = &core.http;
 
         fs::create_dir_all(&core.user_bin_dir).map_err(|e| e.to_string())?;
 
         if core.ytdlp_path().is_none() || force_update_ytdlp {
             {
-                let mut s = core.setup.lock().unwrap();
+                let mut s = lock_unpoisoned(&core.setup);
                 s.message = "Descargando yt-dlp...".into();
                 s.progress = 0.25;
             }
+            info!("downloading latest yt-dlp binary");
             let bytes = client
                 .get("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe")
                 .send()
@@ -319,10 +423,11 @@ pub async fn run_setup_tools(core: Arc<SharedCore>, force_update_ytdlp: bool) {
 
         if core.ffmpeg_path().is_none() {
             {
-                let mut s = core.setup.lock().unwrap();
+                let mut s = lock_unpoisoned(&core.setup);
                 s.message = "Descargando FFmpeg...".into();
                 s.progress = 0.55;
             }
+            info!("downloading FFmpeg release essentials");
             let bytes = client
                 .get("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip")
                 .send()
@@ -335,7 +440,7 @@ pub async fn run_setup_tools(core: Arc<SharedCore>, force_update_ytdlp: bool) {
                 .map_err(|e| e.to_string())?;
 
             {
-                let mut s = core.setup.lock().unwrap();
+                let mut s = lock_unpoisoned(&core.setup);
                 s.message = "Extrayendo FFmpeg y FFprobe...".into();
                 s.progress = 0.85;
             }
@@ -368,40 +473,56 @@ pub async fn run_setup_tools(core: Arc<SharedCore>, force_update_ytdlp: bool) {
     }
     .await;
 
-    let mut s = core.setup.lock().unwrap();
+    let mut s = lock_unpoisoned(&core.setup);
     s.running = false;
     match result {
         Ok(()) => {
             s.progress = 1.0;
             s.message = "Motores listos.".into();
             s.error = None;
+            info!("engine setup finished cleanly");
         }
         Err(e) => {
+            error!("engine setup failed: {e}");
             s.error = Some(e);
         }
     }
 }
 
+/// Analiza metadatos y calidades disponibles de una URL sin descargar el archivo.
 pub async fn inspect_url_task(
     core: Arc<SharedCore>,
     url: String,
     cookies_browser: String,
+    cookies_file: String,
     allow_playlist: bool,
     proxy: String,
 ) {
-    *core.inspecting.lock().unwrap() = true;
-    let res = inspect_url_inner(&core, &url, &cookies_browser, allow_playlist, &proxy).await;
-    *core.inspect_result.lock().unwrap() = Some(res);
-    *core.inspecting.lock().unwrap() = false;
+    *lock_unpoisoned(&core.inspecting) = true;
+    let res = inspect_url_inner(
+        &core,
+        &url,
+        &cookies_browser,
+        &cookies_file,
+        allow_playlist,
+        &proxy,
+    )
+    .await;
+    *lock_unpoisoned(&core.inspect_result) = Some(res);
+    *lock_unpoisoned(&core.inspecting) = false;
 }
 
 async fn inspect_url_inner(
     core: &SharedCore,
     url: &str,
     cookies_browser: &str,
+    cookies_file: &str,
     allow_playlist: bool,
     proxy: &str,
 ) -> Result<MediaInfo, String> {
+    if !is_valid_http_url(url) {
+        return Err("Enlace invalido: debe comenzar con http:// o https://".to_string());
+    }
     let ytdlp = core
         .ytdlp_path()
         .ok_or_else(|| "yt-dlp no esta instalado todavia.".to_string())?;
@@ -418,15 +539,19 @@ async fn inspect_url_inner(
     } else {
         args.push("--no-playlist".into());
     }
-    if !cookies_browser.is_empty() && cookies_browser != "none" {
+    if !cookies_file.trim().is_empty() && Path::new(cookies_file.trim()).is_file() {
+        args.push("--cookies".into());
+        args.push(cookies_file.trim().to_string());
+    } else if !cookies_browser.is_empty() && cookies_browser != "none" {
         args.push("--cookies-from-browser".into());
         args.push(cookies_browser.to_string());
     }
-    if !proxy.trim().is_empty() {
+    if !proxy.trim().is_empty() && is_valid_proxy_url(proxy) {
         args.push("--proxy".into());
         args.push(proxy.trim().to_string());
     }
-    args.push(url.to_string());
+    args.push("--".into());
+    args.push(url.trim().to_string());
 
     let mut cmd = Command::new(&ytdlp);
     cmd.args(&args)
@@ -591,6 +716,7 @@ pub struct DownloadParams {
     pub audio_quality: String,
     pub output_dir: String,
     pub cookies_browser: String,
+    pub cookies_file: String,
     pub allow_playlist: bool,
     pub embed_subs: bool,
     pub rate_limit: String,
@@ -622,6 +748,7 @@ pub fn enqueue_download(
         audio_quality: params.audio_quality,
         output_dir: params.output_dir,
         cookies_browser: params.cookies_browser,
+        cookies_file: params.cookies_file,
         allow_playlist: params.allow_playlist,
         embed_subs: params.embed_subs,
         rate_limit: params.rate_limit,
@@ -638,7 +765,8 @@ pub fn enqueue_download(
         error: String::new(),
     };
 
-    core.jobs.lock().unwrap().insert(0, job.clone());
+    lock_unpoisoned(&core.jobs).insert(0, job.clone());
+    core.bump_jobs_rev();
     core.persist_history();
 
     rt.spawn(async move {
@@ -646,9 +774,10 @@ pub fn enqueue_download(
     });
 }
 
+/// Reanuda un trabajo pausado o con error desde el punto guardado (`--continue`).
 pub fn resume_job(rt: &tokio::runtime::Handle, core: Arc<SharedCore>, job_id: &str) {
     let job_opt = {
-        let mut jobs = core.jobs.lock().unwrap();
+        let mut jobs = lock_unpoisoned(&core.jobs);
         if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
             if matches!(j.status, JobStatus::Paused | JobStatus::Error) {
                 j.status = JobStatus::Queued;
@@ -663,6 +792,7 @@ pub fn resume_job(rt: &tokio::runtime::Handle, core: Arc<SharedCore>, job_id: &s
     };
 
     if let Some(job) = job_opt {
+        core.bump_jobs_rev();
         core.persist_history();
         let id = job.id.clone();
         rt.spawn(async move {
@@ -671,66 +801,9 @@ pub fn resume_job(rt: &tokio::runtime::Handle, core: Arc<SharedCore>, job_id: &s
     }
 }
 
-async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJob) {
-    // Esperar un cupo disponible según max_concurrent (1, 2 o 3)
-    let stop_notify = Arc::new(Notify::new());
-    core.job_stops
-        .lock()
-        .unwrap()
-        .insert(job_id.clone(), stop_notify.clone());
-
-    loop {
-        if core.stop_reasons.lock().unwrap().contains_key(&job_id) {
-            core.job_stops.lock().unwrap().remove(&job_id);
-            let reason = core.stop_reasons.lock().unwrap().remove(&job_id);
-            update_job(&core, &job_id, |j| {
-                j.status = match reason {
-                    Some(StopReason::Pause) => JobStatus::Paused,
-                    _ => JobStatus::Cancelled,
-                };
-            });
-            core.persist_history();
-            return;
-        }
-        let max_c = core.max_concurrent.load(Ordering::Relaxed).max(1);
-        let cur = core.active_slots.load(Ordering::Acquire);
-        if cur < max_c
-            && core
-                .active_slots
-                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            break;
-        }
-        tokio::select! {
-            _ = core.slot_notify.notified() => {},
-            _ = stop_notify.notified() => {},
-        }
-    }
-
-    struct SlotGuard(Arc<SharedCore>);
-    impl Drop for SlotGuard {
-        fn drop(&mut self) {
-            self.0.active_slots.fetch_sub(1, Ordering::AcqRel);
-            self.0.slot_notify.notify_one();
-        }
-    }
-    let _slot_guard = SlotGuard(core.clone());
-
-    let Some(ytdlp) = core.ytdlp_path() else {
-        core.job_stops.lock().unwrap().remove(&job_id);
-        update_job(&core, &job_id, |j| {
-            j.status = JobStatus::Error;
-            j.error = "yt-dlp no esta instalado.".into();
-        });
-        core.persist_history();
-        return;
-    };
-
-    let _ = fs::create_dir_all(&job.output_dir);
-    update_job(&core, &job_id, |j| j.status = JobStatus::Downloading);
-    core.persist_history();
-
+/// Construye el arreglo de argumentos seguros para `yt-dlp` (sin concatenación de shell
+/// y siempre con separador `--` antes de la URL para evitar inyección de flags).
+pub fn build_ytdlp_args(job: &DownloadJob, ffmpeg_dir: &Path, clear_cache: bool) -> Vec<String> {
     let output_template = PathBuf::from(&job.output_dir)
         .join("%(title).180B [%(id)s].%(ext)s")
         .to_string_lossy()
@@ -744,7 +817,7 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
         "--encoding".to_string(),
         "utf-8".to_string(),
         "--ffmpeg-location".to_string(),
-        core.ffmpeg_dir().to_string_lossy().to_string(),
+        ffmpeg_dir.to_string_lossy().to_string(),
         "--concurrent-fragments".to_string(),
         job.concurrent_fragments.max(1).to_string(),
         "--retries".to_string(),
@@ -757,12 +830,16 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
         output_template,
     ];
 
+    if clear_cache {
+        args.push("--rm-cache-dir".into());
+    }
+
     if !job.rate_limit.trim().is_empty() && job.rate_limit != "unlimited" {
         args.push("--limit-rate".into());
         args.push(job.rate_limit.trim().to_string());
     }
 
-    if !job.proxy.trim().is_empty() {
+    if !job.proxy.trim().is_empty() && is_valid_proxy_url(&job.proxy) {
         args.push("--proxy".into());
         args.push(job.proxy.trim().to_string());
     }
@@ -773,7 +850,10 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
         args.push("--no-playlist".into());
     }
 
-    if !job.cookies_browser.is_empty() && job.cookies_browser != "none" {
+    if !job.cookies_file.trim().is_empty() {
+        args.push("--cookies".into());
+        args.push(job.cookies_file.trim().to_string());
+    } else if !job.cookies_browser.is_empty() && job.cookies_browser != "none" {
         args.push("--cookies-from-browser".into());
         args.push(job.cookies_browser.clone());
     }
@@ -852,121 +932,208 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
     args.extend([
         "--print".into(),
         "after_move:FINAL_FILE:%(filepath)s".into(),
-        job.url.clone(),
+        "--".into(),
+        job.url.trim().to_string(),
     ]);
+    args
+}
 
-    let mut cmd = Command::new(&ytdlp);
-    cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJob) {
+    if !is_valid_http_url(&job.url) {
+        update_job(&core, &job_id, |j| {
+            j.status = JobStatus::Error;
+            j.error = "Enlace invalido: debe comenzar con http:// o https://".into();
+        });
+        core.persist_history();
+        return;
+    }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
+    // Esperar un cupo disponible según max_concurrent (1, 2 o 3)
+    let stop_notify = Arc::new(Notify::new());
+    lock_unpoisoned(&core.job_stops).insert(job_id.clone(), stop_notify.clone());
+
+    loop {
+        if lock_unpoisoned(&core.stop_reasons).contains_key(&job_id) {
+            lock_unpoisoned(&core.job_stops).remove(&job_id);
+            let reason = lock_unpoisoned(&core.stop_reasons).remove(&job_id);
             update_job(&core, &job_id, |j| {
-                j.status = JobStatus::Error;
-                j.error = format!("Error iniciando yt-dlp: {e}");
+                j.status = match reason {
+                    Some(StopReason::Pause) => JobStatus::Paused,
+                    _ => JobStatus::Cancelled,
+                };
             });
             core.persist_history();
             return;
         }
+        let max_c = core.max_concurrent.load(Ordering::Relaxed).max(1);
+        let cur = core.active_slots.load(Ordering::Acquire);
+        if cur < max_c
+            && core
+                .active_slots
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            break;
+        }
+        tokio::select! {
+            _ = core.slot_notify.notified() => {},
+            _ = stop_notify.notified() => {},
+        }
+    }
+
+    struct SlotGuard(Arc<SharedCore>);
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            self.0.active_slots.fetch_sub(1, Ordering::AcqRel);
+            self.0.slot_notify.notify_one();
+        }
+    }
+    let _slot_guard = SlotGuard(core.clone());
+
+    let Some(ytdlp) = core.ytdlp_path() else {
+        lock_unpoisoned(&core.job_stops).remove(&job_id);
+        update_job(&core, &job_id, |j| {
+            j.status = JobStatus::Error;
+            j.error = "yt-dlp no esta instalado.".into();
+        });
+        core.persist_history();
+        return;
     };
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    if let Err(e) = fs::create_dir_all(&job.output_dir) {
+        lock_unpoisoned(&core.job_stops).remove(&job_id);
+        update_job(&core, &job_id, |j| {
+            j.status = JobStatus::Error;
+            j.error = format!("No se pudo crear carpeta: {e}");
+        });
+        core.persist_history();
+        return;
+    }
 
-    let progress_re = Regex::new(
-        r"\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+~?(\S+))?(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?",
-    )
-    .unwrap();
-    let dest_re = Regex::new(
-        r#"\[(?:download|Merger|ExtractAudio)\]\s+(?:Destination:\s+|Merging formats into\s+"?)(.+?)"?$"#,
-    )
-    .unwrap();
+    update_job(&core, &job_id, |j| {
+        j.status = JobStatus::Downloading;
+        j.error.clear();
+    });
+    core.persist_history();
 
-    let core_out = core.clone();
-    let jid_out = job_id.clone();
-    let out_task = tokio::spawn(async move {
-        if let Some(out) = stdout {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(raw)) = lines.next_line().await {
-                let line = raw.trim();
-                if let Some(path) = line.strip_prefix("FINAL_FILE:") {
-                    update_job(&core_out, &jid_out, |j| {
-                        j.file_path = path.trim().to_string()
-                    });
-                    continue;
-                }
-                if let Some(caps) = progress_re.captures(line) {
-                    update_job(&core_out, &jid_out, |j| {
-                        if let Some(m) = caps.get(1) {
-                            if let Ok(pct) = m.as_str().parse::<f32>() {
-                                j.progress = (pct / 100.0).clamp(0.0, 1.0);
-                            }
-                        }
-                        if let Some(m) = caps.get(2) {
-                            j.size = m.as_str().to_string();
-                        }
-                        if let Some(m) = caps.get(3) {
-                            j.speed = m.as_str().to_string();
-                        }
-                        if let Some(m) = caps.get(4) {
-                            j.eta = m.as_str().to_string();
-                        }
-                        j.status = JobStatus::Downloading;
-                    });
-                    continue;
-                }
-                if line.starts_with("[ExtractAudio]")
-                    || line.starts_with("[Merger]")
-                    || line.starts_with("[Metadata]")
-                    || line.starts_with("[EmbedThumbnail]")
-                    || line.starts_with("[VideoRemuxer]")
-                {
-                    update_job(&core_out, &jid_out, |j| {
-                        j.status = JobStatus::Processing;
-                        j.progress = 0.99;
-                    });
-                }
-                if let Some(caps) = dest_re.captures(line) {
-                    if let Some(m) = caps.get(1) {
+    // Intento normal + reintento automático con --rm-cache-dir si hay HTTP 403 Forbidden
+    let mut final_ok = false;
+    let mut final_stderr = String::new();
+    for attempt in 0..2 {
+        let clear_cache = attempt > 0;
+        let args = build_ytdlp_args(&job, &core.ffmpeg_dir(), clear_cache);
+
+        let mut cmd = Command::new(&ytdlp);
+        cmd.args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                error!("failed spawning yt-dlp for job {job_id}: {e}");
+                final_stderr = format!("ERROR: Error iniciando yt-dlp: {e}");
+                break;
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let core_out = core.clone();
+        let jid_out = job_id.clone();
+        let out_task = tokio::spawn(async move {
+            if let Some(out) = stdout {
+                let mut lines = BufReader::new(out).lines();
+                while let Ok(Some(raw)) = lines.next_line().await {
+                    let line = raw.trim();
+                    if let Some(path) = line.strip_prefix("FINAL_FILE:") {
                         update_job(&core_out, &jid_out, |j| {
-                            if j.file_path.is_empty() {
-                                j.file_path = m.as_str().trim().trim_matches('"').to_string();
-                            }
+                            j.file_path = path.trim().to_string()
                         });
+                        continue;
+                    }
+                    if let Some(caps) = progress_regex().and_then(|re| re.captures(line)) {
+                        update_job(&core_out, &jid_out, |j| {
+                            if let Some(m) = caps.get(1) {
+                                if let Ok(pct) = m.as_str().parse::<f32>() {
+                                    j.progress = (pct / 100.0).clamp(0.0, 1.0);
+                                }
+                            }
+                            if let Some(m) = caps.get(2) {
+                                j.size = m.as_str().to_string();
+                            }
+                            if let Some(m) = caps.get(3) {
+                                j.speed = m.as_str().to_string();
+                            }
+                            if let Some(m) = caps.get(4) {
+                                j.eta = m.as_str().to_string();
+                            }
+                            j.status = JobStatus::Downloading;
+                        });
+                        continue;
+                    }
+                    if line.starts_with("[ExtractAudio]")
+                        || line.starts_with("[Merger]")
+                        || line.starts_with("[Metadata]")
+                        || line.starts_with("[EmbedThumbnail]")
+                        || line.starts_with("[VideoRemuxer]")
+                    {
+                        update_job(&core_out, &jid_out, |j| {
+                            j.status = JobStatus::Processing;
+                            j.progress = 0.99;
+                        });
+                    }
+                    if let Some(caps) = dest_regex().and_then(|re| re.captures(line)) {
+                        if let Some(m) = caps.get(1) {
+                            update_job(&core_out, &jid_out, |j| {
+                                if j.file_path.is_empty() {
+                                    j.file_path = m.as_str().trim().trim_matches('"').to_string();
+                                }
+                            });
+                        }
                     }
                 }
             }
-        }
-    });
+        });
 
-    let err_task = tokio::spawn(async move {
-        let mut collected = String::new();
-        if let Some(err) = stderr {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                collected.push_str(&line);
-                collected.push('\n');
+        let err_task = tokio::spawn(async move {
+            let mut collected = String::new();
+            if let Some(err) = stderr {
+                let mut lines = BufReader::new(err).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    collected.push_str(&line);
+                    collected.push('\n');
+                }
             }
-        }
-        collected
-    });
+            collected
+        });
 
-    let status = tokio::select! {
-        res = child.wait() => res,
-        _ = stop_notify.notified() => {
-            let _ = child.kill().await;
-            child.wait().await
-        }
-    };
-    let _ = out_task.await;
-    let stderr_text = err_task.await.unwrap_or_default();
+        let status = tokio::select! {
+            res = child.wait() => res,
+            _ = stop_notify.notified() => {
+                let _ = child.kill().await;
+                child.wait().await
+            }
+        };
+        let _ = out_task.await;
+        final_stderr = err_task.await.unwrap_or_default();
+        final_ok = status.map(|s| s.success()).unwrap_or(false);
 
-    core.job_stops.lock().unwrap().remove(&job_id);
-    let stop_reason = core.stop_reasons.lock().unwrap().remove(&job_id);
+        if final_ok || lock_unpoisoned(&core.stop_reasons).contains_key(&job_id) {
+            break;
+        }
+        if attempt == 0 && final_stderr.contains("HTTP Error 403") {
+            warn!("job {job_id} hit HTTP 403; retrying once with --rm-cache-dir");
+            continue;
+        }
+        break;
+    }
+
+    lock_unpoisoned(&core.job_stops).remove(&job_id);
+    let stop_reason = lock_unpoisoned(&core.stop_reasons).remove(&job_id);
 
     let mut completed_title: Option<String> = None;
     update_job(&core, &job_id, |j| match stop_reason {
@@ -981,7 +1148,7 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
             j.eta.clear();
         }
         None => {
-            if status.map(|s| s.success()).unwrap_or(false) {
+            if final_ok {
                 j.status = JobStatus::Completed;
                 j.progress = 1.0;
                 j.speed.clear();
@@ -989,18 +1156,20 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
                 completed_title = Some(j.title.clone());
             } else {
                 j.status = JobStatus::Error;
-                let cleaned = clean_error(&stderr_text);
+                let cleaned = clean_error(&final_stderr);
                 j.error = if cleaned.is_empty() {
                     "La descarga fallo.".into()
                 } else {
                     cleaned
                 };
+                error!("job {job_id} failed: {}", j.error);
             }
         }
     });
     core.persist_history();
 
     if let Some(title) = completed_title {
+        info!("job {job_id} completed: {title}");
         if core.notify_on_complete.load(Ordering::Relaxed) {
             send_completion_notification(&title);
         }
@@ -1020,25 +1189,27 @@ fn send_completion_notification(title: &str) {
             .chars()
             .take(120)
             .collect::<String>();
-        let ps = format!(
-            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
-             [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
-             $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-             $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">MonoDrop</text><text id=\"2\">{safe}</text></binding></visual></toast>'); \
-             $toast = New-Object Windows.UI.Notifications.ToastNotification $xml; \
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
-        );
-        let _ = std::process::Command::new("powershell.exe")
+        let ps = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+                  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
+                  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+                  $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">MonoDrop</text><text id=\"2\">' + $env:MONODROP_TITLE + '</text></binding></visual></toast>'); \
+                  $toast = New-Object Windows.UI.Notifications.ToastNotification $xml; \
+                  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)";
+        if let Err(err) = std::process::Command::new("powershell.exe")
+            .env("MONODROP_TITLE", safe)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                &ps,
+                ps,
             ])
             .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+            .spawn()
+        {
+            warn!("failed spawning Windows toast notification: {err}");
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1047,31 +1218,31 @@ fn send_completion_notification(title: &str) {
 }
 
 fn update_job<F: FnOnce(&mut DownloadJob)>(core: &SharedCore, id: &str, f: F) {
-    let mut jobs = core.jobs.lock().unwrap();
+    let mut jobs = lock_unpoisoned(&core.jobs);
     if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
         f(j);
+        core.bump_jobs_rev();
     }
 }
 
+/// Pausa una descarga activa conservando el archivo parcial para reanudarla luego.
 pub fn pause_job(core: &SharedCore, id: &str) {
-    core.stop_reasons
-        .lock()
-        .unwrap()
-        .insert(id.to_string(), StopReason::Pause);
+    lock_unpoisoned(&core.stop_reasons).insert(id.to_string(), StopReason::Pause);
     update_job(core, id, |j| {
         j.status = JobStatus::Paused;
         j.speed.clear();
         j.eta.clear();
     });
-    if let Some(notify) = core.job_stops.lock().unwrap().get(id).cloned() {
+    if let Some(notify) = lock_unpoisoned(&core.job_stops).get(id).cloned() {
         notify.notify_one();
     }
     core.persist_history();
 }
 
+/// Pausa todas las descargas activas (usado al confirmar el cierre de la aplicación).
 pub fn pause_all_active_jobs(core: &SharedCore) {
     let active_ids: Vec<String> = {
-        let jobs = core.jobs.lock().unwrap();
+        let jobs = lock_unpoisoned(&core.jobs);
         jobs.iter()
             .filter(|j| {
                 matches!(
@@ -1087,33 +1258,34 @@ pub fn pause_all_active_jobs(core: &SharedCore) {
     }
 }
 
+/// Cancela definitivamente una descarga activa o pausada.
 pub fn cancel_job(core: &SharedCore, id: &str) {
-    core.stop_reasons
-        .lock()
-        .unwrap()
-        .insert(id.to_string(), StopReason::Cancel);
+    lock_unpoisoned(&core.stop_reasons).insert(id.to_string(), StopReason::Cancel);
     update_job(core, id, |j| {
         j.status = JobStatus::Cancelled;
         j.speed.clear();
         j.eta.clear();
     });
-    if let Some(notify) = core.job_stops.lock().unwrap().get(id).cloned() {
+    if let Some(notify) = lock_unpoisoned(&core.job_stops).get(id).cloned() {
         notify.notify_one();
     }
     core.persist_history();
 }
 
+/// Elimina un ítem puntual del historial de descargas.
 pub fn remove_job(core: &SharedCore, id: &str) {
     {
-        let mut jobs = core.jobs.lock().unwrap();
+        let mut jobs = lock_unpoisoned(&core.jobs);
         jobs.retain(|j| j.id != id);
     }
+    core.bump_jobs_rev();
     core.persist_history();
 }
 
+/// Elimina todas las descargas finalizadas/canceladas/con error, conservando activas y pausadas.
 pub fn clear_finished_jobs(core: &SharedCore) -> usize {
     let removed = {
-        let mut jobs = core.jobs.lock().unwrap();
+        let mut jobs = lock_unpoisoned(&core.jobs);
         let before = jobs.len();
         jobs.retain(|j| {
             matches!(
@@ -1127,14 +1299,16 @@ pub fn clear_finished_jobs(core: &SharedCore) -> usize {
         before.saturating_sub(jobs.len())
     };
     if removed > 0 {
+        core.bump_jobs_rev();
         core.persist_history();
     }
     removed
 }
 
+/// Consulta GitHub Releases para verificar si existe una versión más reciente.
 pub async fn check_github_update(core: Arc<SharedCore>) {
     {
-        let mut u = core.update.lock().unwrap();
+        let mut u = lock_unpoisoned(&core.update);
         if u.checking {
             return;
         }
@@ -1144,14 +1318,10 @@ pub async fn check_github_update(core: Arc<SharedCore>) {
 
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let res: Result<UpdateInfo, String> = async {
-        let client = reqwest::Client::builder()
-            .user_agent(format!("MonoDrop/{APP_VERSION}"))
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
-            .map_err(|e| e.to_string())?;
-
-        let resp = client
+        let resp = core
+            .http
             .get(&api_url)
+            .timeout(std::time::Duration::from_secs(12))
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -1211,10 +1381,11 @@ pub async fn check_github_update(core: Arc<SharedCore>) {
     }
     .await;
 
-    let mut u = core.update.lock().unwrap();
+    let mut u = lock_unpoisoned(&core.update);
     match res {
         Ok(info) => *u = info,
         Err(e) => {
+            warn!("github update check failed: {e}");
             u.checking = false;
             u.checked = true;
             u.error = Some(e);
@@ -1222,6 +1393,7 @@ pub async fn check_github_update(core: Arc<SharedCore>) {
     }
 }
 
+/// Abre la carpeta contenedora en el explorador del sistema (seleccionando el archivo si existe).
 pub fn open_in_explorer(path: &str, fallback_dir: &Path) {
     let target = if path.trim().is_empty() {
         fallback_dir.to_path_buf()
@@ -1232,10 +1404,13 @@ pub fn open_in_explorer(path: &str, fallback_dir: &Path) {
     {
         use std::os::windows::process::CommandExt;
         if target.is_file() {
-            let clean = target.to_string_lossy().replace('/', "\\");
-            let _ = std::process::Command::new("explorer.exe")
+            let clean = target.to_string_lossy().replace('/', "\\").replace('"', "");
+            if let Err(err) = std::process::Command::new("explorer.exe")
                 .raw_arg(format!("/select,\"{clean}\""))
-                .spawn();
+                .spawn()
+            {
+                warn!("failed opening explorer for file {clean}: {err}");
+            }
         } else {
             let dir = if target.is_dir() {
                 target
@@ -1243,10 +1418,13 @@ pub fn open_in_explorer(path: &str, fallback_dir: &Path) {
                 let _ = fs::create_dir_all(fallback_dir);
                 fallback_dir.to_path_buf()
             };
-            let clean = dir.to_string_lossy().replace('/', "\\");
-            let _ = std::process::Command::new("explorer.exe")
+            let clean = dir.to_string_lossy().replace('/', "\\").replace('"', "");
+            if let Err(err) = std::process::Command::new("explorer.exe")
                 .raw_arg(format!("\"{clean}\""))
-                .spawn();
+                .spawn()
+            {
+                warn!("failed opening explorer for dir {clean}: {err}");
+            }
         }
     }
     #[cfg(target_os = "macos")]
@@ -1273,6 +1451,7 @@ pub fn open_in_explorer(path: &str, fallback_dir: &Path) {
     }
 }
 
+/// Abre un archivo multimedia directamente con la aplicación predeterminada del sistema.
 pub fn open_file(path: &str) {
     let target = PathBuf::from(path.trim());
     if !target.is_file() {
@@ -1281,10 +1460,13 @@ pub fn open_file(path: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let clean = target.to_string_lossy().replace('/', "\\");
-        let _ = std::process::Command::new("explorer.exe")
+        let clean = target.to_string_lossy().replace('/', "\\").replace('"', "");
+        if let Err(err) = std::process::Command::new("explorer.exe")
             .raw_arg(format!("\"{clean}\""))
-            .spawn();
+            .spawn()
+        {
+            warn!("failed opening file {clean}: {err}");
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -1455,6 +1637,7 @@ mod tests {
             audio_quality: "0".into(),
             output_dir: ".".into(),
             cookies_browser: "none".into(),
+            cookies_file: String::new(),
             allow_playlist: false,
             embed_subs: false,
             rate_limit: "unlimited".into(),
@@ -1489,5 +1672,59 @@ mod tests {
                 "https://www.tiktok.com/@a/video/1".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn test_url_and_proxy_validation() {
+        assert!(is_valid_http_url("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(!is_valid_http_url("--exec calc.exe"));
+        assert!(!is_valid_http_url("ftp://example.com/file"));
+        assert!(is_valid_proxy_url(""));
+        assert!(is_valid_proxy_url("socks5://127.0.0.1:1080"));
+        assert!(!is_valid_proxy_url("--malicious-flag"));
+    }
+
+    #[test]
+    fn test_build_ytdlp_args_security_and_modes() {
+        let job = DownloadJob {
+            id: "j1".into(),
+            url: "https://example.com/v".into(),
+            title: "T".into(),
+            platform: "Web".into(),
+            is_audio: false,
+            video_no_audio: true,
+            quality: "1080".into(),
+            format: "mp4".into(),
+            audio_quality: "0".into(),
+            output_dir: "out".into(),
+            cookies_browser: "chrome".into(),
+            cookies_file: "C:\\cookies.txt".into(),
+            allow_playlist: false,
+            embed_subs: false,
+            rate_limit: "2M".into(),
+            concurrent_fragments: 4,
+            retries: "5".into(),
+            proxy: "http://127.0.0.1:8080".into(),
+            embed_metadata: true,
+            status: JobStatus::Queued,
+            progress: 0.0,
+            speed: String::new(),
+            eta: String::new(),
+            size: String::new(),
+            file_path: String::new(),
+            error: String::new(),
+        };
+        let args = build_ytdlp_args(&job, Path::new("bin"), true);
+        // cookies.txt tiene prioridad sobre cookies_browser
+        assert!(args.contains(&"--cookies".to_string()));
+        assert!(!args.contains(&"--cookies-from-browser".to_string()));
+        // modo mute usa remux sin audio
+        assert!(args.contains(&"VideoRemuxer+ffmpeg_o:-an".to_string()));
+        // reintento 403 incluye --rm-cache-dir
+        assert!(args.contains(&"--rm-cache-dir".to_string()));
+        // siempre incluye separador -- justo antes de la URL
+        let len = args.len();
+        assert_eq!(args[len - 2], "--");
+        assert_eq!(args[len - 1], "https://example.com/v");
     }
 }

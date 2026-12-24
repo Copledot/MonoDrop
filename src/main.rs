@@ -2,268 +2,45 @@
 
 mod engine;
 mod i18n;
+mod settings;
+mod tray;
+mod ui;
 
 use eframe::egui::{
-    self, Align, Color32, ColorImage, FontData, FontDefinitions, FontFamily, Id, Layout, Margin,
-    Pos2, Rect, RichText, Rounding, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    self, Align, Color32, ColorImage, FontFamily, Id, Layout, Margin, Pos2, Rect, RichText,
+    Rounding, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use engine::{
     cancel_job, check_github_update, clear_finished_jobs, enqueue_download,
-    extract_urls_from_dropped_file, extract_urls_from_text, inspect_url_task, open_file,
-    open_in_explorer, open_url, pause_all_active_jobs, pause_job, remove_job, resume_job,
-    run_setup_tools, DownloadParams, JobStatus, MediaInfo, SharedCore, APP_VERSION, GITHUB_REPO,
+    extract_urls_from_dropped_file, extract_urls_from_text, inspect_url_task, lock_unpoisoned,
+    open_file, open_in_explorer, open_url, pause_all_active_jobs, pause_job, remove_job,
+    resume_job, run_setup_tools, DownloadJob, DownloadParams, JobStatus, MediaInfo, SharedCore,
+    APP_VERSION, GITHUB_REPO,
 };
 use i18n::{tr, Lang};
-use serde::{Deserialize, Serialize};
+use settings::{
+    code_to_lang, lang_needs_cjk, lang_to_code, load_settings, save_settings,
+    summarize_release_notes, JobFilter, Preset, UserSettings,
+};
 use std::{
     fs,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tracing::info;
+#[cfg(windows)]
+use tray::{create_tray_icon, TrayHandle};
+use ui::{
+    theme::{apply_visuals, configure_fonts, ease_out_cubic, lerp_color, Palette},
+    widgets::{
+        draw_editorial_progress, draw_monodrop_logo, draw_rotating_chevron, draw_sliding_segmented,
+        draw_status_pill, editorial_dropdown, icon_square_btn, mono_label, outline_tag,
+        primary_btn, secondary_btn, solid_tag,
+    },
+};
 
 const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
-
-fn default_rate_limit() -> String {
-    "unlimited".into()
-}
-fn default_fragments() -> u8 {
-    4
-}
-fn default_retries() -> String {
-    "5".into()
-}
-fn default_true() -> bool {
-    true
-}
-fn default_max_concurrent() -> u8 {
-    2
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Preset {
-    name: String,
-    is_audio: bool,
-    quality: String,
-    format: String,
-    audio_quality: String,
-}
-
-fn default_presets() -> Vec<Preset> {
-    vec![
-        Preset {
-            name: "1080p MP4".into(),
-            is_audio: false,
-            quality: "1080".into(),
-            format: "mp4".into(),
-            audio_quality: "0".into(),
-        },
-        Preset {
-            name: "MP3 320k".into(),
-            is_audio: true,
-            quality: "best".into(),
-            format: "mp3".into(),
-            audio_quality: "320K".into(),
-        },
-        Preset {
-            name: "Audio FLAC".into(),
-            is_audio: true,
-            quality: "best".into(),
-            format: "flac".into(),
-            audio_quality: "0".into(),
-        },
-    ]
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JobFilter {
-    All,
-    Active,
-    Paused,
-    Done,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct UserSettings {
-    dark_mode: bool,
-    lang: Lang,
-    output_dir: String,
-    #[serde(default = "default_rate_limit")]
-    rate_limit: String,
-    #[serde(default = "default_fragments")]
-    concurrent_fragments: u8,
-    #[serde(default = "default_retries")]
-    retries: String,
-    #[serde(default)]
-    proxy: String,
-    #[serde(default = "default_true")]
-    embed_metadata: bool,
-    #[serde(default = "default_max_concurrent")]
-    max_concurrent_downloads: u8,
-    #[serde(default = "default_true")]
-    notify_on_complete: bool,
-    #[serde(default)]
-    minimize_to_tray: bool,
-    #[serde(default = "default_true")]
-    show_presets: bool,
-    #[serde(default = "default_presets")]
-    presets: Vec<Preset>,
-}
-
-impl Default for UserSettings {
-    fn default() -> Self {
-        Self {
-            dark_mode: true,
-            lang: Lang::Es,
-            output_dir: String::new(),
-            rate_limit: default_rate_limit(),
-            concurrent_fragments: default_fragments(),
-            retries: default_retries(),
-            proxy: String::new(),
-            embed_metadata: true,
-            max_concurrent_downloads: default_max_concurrent(),
-            notify_on_complete: true,
-            minimize_to_tray: false,
-            show_presets: true,
-            presets: default_presets(),
-        }
-    }
-}
-
-#[cfg(windows)]
-struct TrayHandle {
-    _tray: tray_icon::TrayIcon,
-    open_id: tray_icon::menu::MenuId,
-    quit_id: tray_icon::menu::MenuId,
-}
-
-#[cfg(windows)]
-fn create_tray_icon() -> Option<TrayHandle> {
-    use tray_icon::{
-        menu::{Menu, MenuItem},
-        Icon as TrayIconImg, TrayIconBuilder,
-    };
-    let icon = TrayIconImg::from_rgba(WINDOW_ICON_RGBA.to_vec(), 64, 64).ok()?;
-    let menu = Menu::new();
-    let open_item = MenuItem::new("Abrir MonoDrop", true, None);
-    let quit_item = MenuItem::new("Salir", true, None);
-    let open_id = open_item.id().clone();
-    let quit_id = quit_item.id().clone();
-    let _ = menu.append(&open_item);
-    let _ = menu.append(&quit_item);
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("MonoDrop")
-        .with_icon(icon)
-        .build()
-        .ok()?;
-    Some(TrayHandle {
-        _tray: tray,
-        open_id,
-        quit_id,
-    })
-}
-
-fn settings_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("MonoDrop")
-        .join("settings.json")
-}
-
-fn load_settings() -> UserSettings {
-    fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn save_settings(s: &UserSettings) {
-    let path = settings_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(s) {
-        let _ = fs::write(path, json);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Palette {
-    bg: Color32,
-    panel: Color32,
-    panel_alt: Color32,
-    ink: Color32,
-    muted: Color32,
-    border: Color32,
-    border_strong: Color32,
-    inv_bg: Color32,
-    inv_ink: Color32,
-    ok: Color32,
-    err: Color32,
-}
-
-impl Palette {
-    fn dark() -> Self {
-        Self {
-            bg: Color32::from_rgb(12, 12, 14),
-            panel: Color32::from_rgb(20, 20, 23),
-            panel_alt: Color32::from_rgb(28, 28, 32),
-            ink: Color32::from_rgb(246, 246, 244),
-            muted: Color32::from_rgb(152, 152, 158),
-            border: Color32::from_rgb(44, 44, 50),
-            border_strong: Color32::from_rgb(76, 76, 84),
-            inv_bg: Color32::from_rgb(246, 246, 244),
-            inv_ink: Color32::from_rgb(12, 12, 14),
-            ok: Color32::from_rgb(74, 222, 128),
-            err: Color32::from_rgb(248, 113, 113),
-        }
-    }
-
-    fn light() -> Self {
-        Self {
-            bg: Color32::from_rgb(245, 245, 243),
-            panel: Color32::from_rgb(255, 255, 255),
-            panel_alt: Color32::from_rgb(240, 240, 236),
-            ink: Color32::from_rgb(18, 18, 20),
-            muted: Color32::from_rgb(98, 98, 102),
-            border: Color32::from_rgb(224, 224, 218),
-            border_strong: Color32::from_rgb(160, 160, 156),
-            inv_bg: Color32::from_rgb(18, 18, 20),
-            inv_ink: Color32::from_rgb(250, 250, 248),
-            ok: Color32::from_rgb(21, 128, 61),
-            err: Color32::from_rgb(185, 28, 28),
-        }
-    }
-
-    fn lerp(a: Self, b: Self, t: f32) -> Self {
-        let lc = |c1: Color32, c2: Color32| -> Color32 {
-            let mix = |x: u8, y: u8| -> u8 {
-                ((x as f32) + ((y as f32) - (x as f32)) * t)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            };
-            Color32::from_rgb(
-                mix(c1.r(), c2.r()),
-                mix(c1.g(), c2.g()),
-                mix(c1.b(), c2.b()),
-            )
-        };
-        Self {
-            bg: lc(a.bg, b.bg),
-            panel: lc(a.panel, b.panel),
-            panel_alt: lc(a.panel_alt, b.panel_alt),
-            ink: lc(a.ink, b.ink),
-            muted: lc(a.muted, b.muted),
-            border: lc(a.border, b.border),
-            border_strong: lc(a.border_strong, b.border_strong),
-            inv_bg: lc(a.inv_bg, b.inv_bg),
-            inv_ink: lc(a.inv_ink, b.inv_ink),
-            ok: lc(a.ok, b.ok),
-            err: lc(a.err, b.err),
-        }
-    }
-}
 
 struct MonoDropApp {
     rt: tokio::runtime::Runtime,
@@ -287,6 +64,9 @@ struct MonoDropApp {
     allow_close: bool,
     hidden_to_tray: bool,
     job_filter: JobFilter,
+    job_search: String,
+    cached_jobs: Vec<DownloadJob>,
+    cached_jobs_rev: u64,
 
     #[cfg(windows)]
     tray: Option<TrayHandle>,
@@ -304,12 +84,7 @@ struct MonoDropApp {
 }
 
 impl MonoDropApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("No se pudo iniciar Tokio");
+    fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Runtime) -> Self {
         let core = SharedCore::new();
 
         let mut settings = load_settings();
@@ -322,7 +97,6 @@ impl MonoDropApp {
         let needs_cjk = lang_needs_cjk(settings.lang);
         configure_fonts(&cc.egui_ctx, needs_cjk);
 
-        // Comprobación silenciosa de actualizaciones al iniciar
         let core_upd = core.clone();
         rt.spawn(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -330,7 +104,10 @@ impl MonoDropApp {
         });
 
         #[cfg(windows)]
-        let tray = create_tray_icon();
+        let tray = create_tray_icon(WINDOW_ICON_RGBA);
+
+        let cached_jobs = lock_unpoisoned(&core.jobs).clone();
+        let cached_jobs_rev = core.jobs_revision();
 
         Self {
             rt,
@@ -353,6 +130,9 @@ impl MonoDropApp {
             allow_close: false,
             hidden_to_tray: false,
             job_filter: JobFilter::All,
+            job_search: String::new(),
+            cached_jobs,
+            cached_jobs_rev,
             #[cfg(windows)]
             tray,
             inspected: None,
@@ -380,10 +160,11 @@ impl MonoDropApp {
         self.inline_error = None;
         let core = self.core.clone();
         let cookies = self.cookies_browser.clone();
+        let cookies_file = self.settings.cookies_file.clone();
         let playlist = self.allow_playlist;
         let proxy = self.settings.proxy.clone();
         self.rt.spawn(async move {
-            inspect_url_task(core, url, cookies, playlist, proxy).await;
+            inspect_url_task(core, url, cookies, cookies_file, playlist, proxy).await;
         });
     }
 
@@ -491,6 +272,7 @@ impl MonoDropApp {
                 audio_quality: self.audio_quality.clone(),
                 output_dir: self.settings.output_dir.clone(),
                 cookies_browser: self.cookies_browser.clone(),
+                cookies_file: self.settings.cookies_file.clone(),
                 allow_playlist: self.allow_playlist,
                 embed_subs: self.embed_subs,
                 rate_limit: self.settings.rate_limit.clone(),
@@ -506,71 +288,12 @@ impl MonoDropApp {
         self.download_confirm_until = Some(Instant::now() + Duration::from_millis(1100));
         self.show_toast(tr(self.settings.lang).toast_download_started);
     }
-
-    fn apply_visuals(&self, ctx: &egui::Context, p: Palette) {
-        let mut visuals = if self.settings.dark_mode {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        visuals.panel_fill = p.bg;
-        visuals.window_fill = p.panel;
-        visuals.extreme_bg_color = p.panel_alt;
-        visuals.faint_bg_color = p.panel_alt;
-        visuals.override_text_color = None;
-        visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
-        visuals.window_rounding = Rounding::same(16.0);
-        visuals.widgets.noninteractive.bg_fill = p.panel;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.ink);
-        visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
-        visuals.widgets.inactive.bg_fill = p.panel_alt;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.ink);
-        visuals.widgets.inactive.rounding = Rounding::same(8.0);
-        visuals.widgets.hovered.bg_fill = p.panel;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.ink);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.ink);
-        visuals.widgets.hovered.rounding = Rounding::same(8.0);
-        visuals.widgets.active.bg_fill = p.inv_bg;
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.inv_ink);
-        visuals.widgets.active.rounding = Rounding::same(8.0);
-        visuals.widgets.open.bg_fill = p.panel_alt;
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.ink);
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.ink);
-        visuals.widgets.open.rounding = Rounding::same(8.0);
-        visuals.selection.bg_fill = if self.settings.dark_mode {
-            Color32::from_rgb(76, 76, 72)
-        } else {
-            Color32::from_rgb(206, 204, 196)
-        };
-        visuals.selection.stroke = Stroke::new(1.0_f32, p.ink);
-        ctx.set_visuals(visuals);
-        ctx.style_mut(|s| {
-            s.text_styles.insert(
-                egui::TextStyle::Body,
-                egui::FontId::new(13.0, FontFamily::Proportional),
-            );
-            s.text_styles.insert(
-                egui::TextStyle::Button,
-                egui::FontId::new(12.5, FontFamily::Proportional),
-            );
-            s.text_styles.insert(
-                egui::TextStyle::Monospace,
-                egui::FontId::new(12.5, FontFamily::Monospace),
-            );
-            s.text_styles.insert(
-                egui::TextStyle::Small,
-                egui::FontId::new(11.0, FontFamily::Proportional),
-            );
-        });
-    }
 }
 
 impl eframe::App for MonoDropApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Recoger resultado de análisis si llegó
-        if let Some(res) = self.core.inspect_result.lock().unwrap().take() {
+        if let Some(res) = lock_unpoisoned(&self.core.inspect_result).take() {
             match res {
                 Ok(info) => {
                     if let Some((w, h, rgba)) = &info.thumb_rgba {
@@ -594,10 +317,15 @@ impl eframe::App for MonoDropApp {
         }
 
         // Solo repintar activamente cuando hay trabajo en curso o temporizadores activos (0% CPU en reposo)
-        let inspecting = *self.core.inspecting.lock().unwrap();
-        let setup_state = self.core.setup.lock().unwrap().clone();
-        let update_state = self.core.update.lock().unwrap().clone();
-        let jobs = self.core.jobs.lock().unwrap().clone();
+        let inspecting = *lock_unpoisoned(&self.core.inspecting);
+        let setup_state = lock_unpoisoned(&self.core.setup).clone();
+        let update_state = lock_unpoisoned(&self.core.update).clone();
+        let cur_rev = self.core.jobs_revision();
+        if cur_rev != self.cached_jobs_rev {
+            self.cached_jobs = lock_unpoisoned(&self.core.jobs).clone();
+            self.cached_jobs_rev = cur_rev;
+        }
+        let jobs = self.cached_jobs.clone();
         let has_active_jobs = jobs.iter().any(|j| {
             matches!(
                 j.status,
@@ -611,7 +339,7 @@ impl eframe::App for MonoDropApp {
         {
             if self.settings.minimize_to_tray && minimized && !self.hidden_to_tray {
                 if self.tray.is_none() {
-                    self.tray = create_tray_icon();
+                    self.tray = create_tray_icon(WINDOW_ICON_RGBA);
                 }
                 if self.tray.is_some() {
                     self.hidden_to_tray = true;
@@ -708,7 +436,7 @@ impl eframe::App for MonoDropApp {
         };
         let theme_t = ctx.animate_value_with_time(Id::new("theme_fade"), theme_target, 0.28);
         let p = Palette::lerp(Palette::dark(), Palette::light(), theme_t);
-        self.apply_visuals(ctx, p);
+        apply_visuals(ctx, p, self.settings.dark_mode);
         let t = tr(self.settings.lang);
 
         // Atajos de teclado globales (Ctrl+Enter, Ctrl+,, Ctrl+L, Ctrl+V)
@@ -828,21 +556,26 @@ impl eframe::App for MonoDropApp {
                                 }
                                 let ic = c + Vec2::new(2.7, -2.3);
                                 let inner_r = 5.1_f32;
-                                let p_end = *pts.last().unwrap() - ic;
-                                let p_start = pts[0] - ic;
-                                let a0 = p_end.y.atan2(p_end.x);
-                                let mut a1 = p_start.y.atan2(p_start.x);
-                                if a1 < a0 {
-                                    a1 += std::f32::consts::TAU;
+                                if let (Some(&last_pt), Some(&first_pt)) = (pts.last(), pts.first())
+                                {
+                                    let p_end = last_pt - ic;
+                                    let p_start = first_pt - ic;
+                                    let a0 = p_end.y.atan2(p_end.x);
+                                    let mut a1 = p_start.y.atan2(p_start.x);
+                                    if a1 < a0 {
+                                        a1 += std::f32::consts::TAU;
+                                    }
+                                    let inner_steps = 12;
+                                    for i in 1..inner_steps {
+                                        let t = i as f32 / inner_steps as f32;
+                                        let a = a0 + (a1 - a0) * t;
+                                        pts.push(ic + Vec2::new(a.cos(), a.sin()) * inner_r);
+                                    }
+                                    painter.add(egui::Shape::closed_line(
+                                        pts,
+                                        Stroke::new(1.5_f32, fg),
+                                    ));
                                 }
-                                let inner_steps = 12;
-                                for i in 1..inner_steps {
-                                    let t = i as f32 / inner_steps as f32;
-                                    let a = a0 + (a1 - a0) * t;
-                                    pts.push(ic + Vec2::new(a.cos(), a.sin()) * inner_r);
-                                }
-                                painter
-                                    .add(egui::Shape::closed_line(pts, Stroke::new(1.5_f32, fg)));
                             }
                         }) {
                             self.settings.dark_mode = !self.settings.dark_mode;
@@ -1617,7 +1350,7 @@ impl eframe::App for MonoDropApp {
                                                 }
 
                                                 if adv_t > 0.01 {
-                                                    let body_h = 104.0 * ease_out_cubic(adv_t);
+                                                    let body_h = 142.0 * ease_out_cubic(adv_t);
                                                     ui.allocate_ui_with_layout(
                                                         Vec2::new(adv_inner_w, body_h),
                                                         Layout::top_down(Align::Min),
@@ -1658,6 +1391,81 @@ impl eframe::App for MonoDropApp {
                                                                 &ck_opts,
                                                                 &mut self.open_dropdown,
                                                             );
+                                                            ui.add_space(6.0);
+                                                            // Selector opcional de archivo cookies.txt (evita bloqueo de Chrome 127+)
+                                                            ui.horizontal(|ui| {
+                                                                if ui
+                                                                    .add_sized(
+                                                                        [104.0, 26.0],
+                                                                        secondary_btn(
+                                                                            t.cookies_file_btn,
+                                                                            p,
+                                                                            9.5,
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    if let Some(file) =
+                                                                        rfd::FileDialog::new()
+                                                                            .add_filter(
+                                                                                "Cookies",
+                                                                                &["txt"],
+                                                                            )
+                                                                            .pick_file()
+                                                                    {
+                                                                        self.settings
+                                                                            .cookies_file = file
+                                                                            .to_string_lossy()
+                                                                            .to_string();
+                                                                        save_settings(
+                                                                            &self.settings,
+                                                                        );
+                                                                    }
+                                                                }
+                                                                if !self
+                                                                    .settings
+                                                                    .cookies_file
+                                                                    .is_empty()
+                                                                {
+                                                                    let fname = PathBuf::from(
+                                                                        &self.settings.cookies_file,
+                                                                    )
+                                                                    .file_name()
+                                                                    .map(|n| {
+                                                                        n.to_string_lossy()
+                                                                            .to_string()
+                                                                    })
+                                                                    .unwrap_or_else(|| {
+                                                                        self.settings
+                                                                            .cookies_file
+                                                                            .clone()
+                                                                    });
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(fname)
+                                                                                .size(11.0)
+                                                                                .color(p.ok),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                    if ui
+                                                                        .add_sized(
+                                                                            [22.0, 22.0],
+                                                                            secondary_btn(
+                                                                                "×", p, 10.0,
+                                                                            ),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        self.settings
+                                                                            .cookies_file
+                                                                            .clear();
+                                                                        save_settings(
+                                                                            &self.settings,
+                                                                        );
+                                                                    }
+                                                                }
+                                                            });
                                                             ui.add_space(7.0);
                                                             ui.horizontal(|ui| {
                                                                 ui.add_space(4.0);
@@ -1909,20 +1717,45 @@ impl eframe::App for MonoDropApp {
                                 });
                                 ui.add_space(6.0);
 
+                                if jobs.len() >= 4 || !self.job_search.is_empty() {
+                                    let te = egui::TextEdit::singleline(&mut self.job_search)
+                                        .desired_width((right_content_w - 16.0).max(120.0))
+                                        .hint_text(t.search_placeholder)
+                                        .margin(Vec2::new(8.0, 5.0));
+                                    ui.add(te);
+                                    ui.add_space(6.0);
+                                }
+
+                                let q_lower = self.job_search.trim().to_lowercase();
                                 let filtered_jobs: Vec<_> = jobs
                                     .iter()
-                                    .filter(|j| match self.job_filter {
-                                        JobFilter::All => true,
-                                        JobFilter::Active => matches!(
-                                            j.status,
-                                            JobStatus::Queued
-                                                | JobStatus::Downloading
-                                                | JobStatus::Processing
-                                        ),
-                                        JobFilter::Paused => {
-                                            matches!(j.status, JobStatus::Paused | JobStatus::Error)
+                                    .filter(|j| {
+                                        let status_ok = match self.job_filter {
+                                            JobFilter::All => true,
+                                            JobFilter::Active => matches!(
+                                                j.status,
+                                                JobStatus::Queued
+                                                    | JobStatus::Downloading
+                                                    | JobStatus::Processing
+                                            ),
+                                            JobFilter::Paused => {
+                                                matches!(
+                                                    j.status,
+                                                    JobStatus::Paused | JobStatus::Error
+                                                )
+                                            }
+                                            JobFilter::Done => j.status == JobStatus::Completed,
+                                        };
+                                        if !status_ok {
+                                            return false;
                                         }
-                                        JobFilter::Done => j.status == JobStatus::Completed,
+                                        if q_lower.is_empty() {
+                                            true
+                                        } else {
+                                            j.title.to_lowercase().contains(&q_lower)
+                                                || j.platform.to_lowercase().contains(&q_lower)
+                                                || j.format.to_lowercase().contains(&q_lower)
+                                        }
                                     })
                                     .collect();
 
@@ -2854,685 +2687,50 @@ impl eframe::App for MonoDropApp {
     }
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let inv = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - inv * inv * inv
-}
-
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let m = |x: u8, y: u8| {
-        ((x as f32) + ((y as f32) - (x as f32)) * t)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
-}
-
-fn lang_to_code(l: Lang) -> &'static str {
-    match l {
-        Lang::Es => "es",
-        Lang::En => "en",
-        Lang::ZhCn => "zh-CN",
-        Lang::ZhTw => "zh-TW",
-        Lang::It => "it",
-        Lang::Fr => "fr",
-        Lang::Pt => "pt",
-        Lang::Ja => "ja",
-        Lang::De => "de",
-    }
-}
-
-fn code_to_lang(code: &str) -> Lang {
-    match code {
-        "en" => Lang::En,
-        "zh-CN" => Lang::ZhCn,
-        "zh-TW" => Lang::ZhTw,
-        "it" => Lang::It,
-        "fr" => Lang::Fr,
-        "pt" => Lang::Pt,
-        "ja" => Lang::Ja,
-        "de" => Lang::De,
-        _ => Lang::Es,
-    }
-}
-
-fn draw_rotating_chevron(painter: &egui::Painter, center: Pos2, open_t: f32, color: Color32) {
-    let angle = open_t * std::f32::consts::PI;
-    let rot = |v: Vec2| -> Pos2 {
-        let c = angle.cos();
-        let s = angle.sin();
-        center + Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
-    };
-    let stroke = Stroke::new(1.5_f32, color);
-    painter.line_segment(
-        [rot(Vec2::new(-4.0, -2.0)), rot(Vec2::new(0.0, 2.2))],
-        stroke,
-    );
-    painter.line_segment(
-        [rot(Vec2::new(0.0, 2.2)), rot(Vec2::new(4.0, -2.0))],
-        stroke,
-    );
-}
-
-fn editorial_dropdown(
-    ui: &mut Ui,
-    p: Palette,
-    id_str: &str,
-    width: f32,
-    selected: &mut String,
-    options: &[(String, String)],
-    open_dropdown: &mut Option<String>,
-) {
-    let is_open = open_dropdown.as_deref() == Some(id_str);
-    let anim_t = ui.ctx().animate_value_with_time(
-        Id::new(format!("{id_str}_anim")),
-        if is_open { 1.0_f32 } else { 0.0_f32 },
-        0.16,
-    );
-
-    let current_label = options
-        .iter()
-        .find(|(v, _)| v == selected)
-        .map(|(_, l)| l.as_str())
-        .unwrap_or(selected.as_str());
-
-    let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
-    let hover_t = ui.ctx().animate_value_with_time(
-        Id::new(format!("{id_str}_hov")),
-        if btn_resp.hovered() || is_open {
-            1.0_f32
-        } else {
-            0.0_f32
-        },
-        0.14,
-    );
-
-    let border_col = lerp_color(p.border, p.ink, hover_t);
-    ui.painter().rect_filled(btn_rect, 8.0, p.panel_alt);
-    ui.painter()
-        .rect_stroke(btn_rect, 8.0, Stroke::new(1.0_f32, border_col));
-
-    let text_clip = Rect::from_min_max(
-        Pos2::new(btn_rect.left() + 8.0, btn_rect.top()),
-        Pos2::new(btn_rect.right() - 24.0, btn_rect.bottom()),
-    );
-    let font = egui::FontId::new(12.5, FontFamily::Proportional);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(current_label.to_string(), font.clone(), p.ink);
-    ui.painter().with_clip_rect(text_clip).galley(
-        Pos2::new(
-            btn_rect.left() + 8.0,
-            btn_rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        p.ink,
-    );
-
-    draw_rotating_chevron(
-        ui.painter(),
-        Pos2::new(btn_rect.right() - 12.0, btn_rect.center().y),
-        anim_t,
-        lerp_color(p.muted, p.ink, hover_t),
-    );
-
-    if btn_resp.clicked() {
-        if is_open {
-            *open_dropdown = None;
-        } else {
-            *open_dropdown = Some(id_str.to_string());
-        }
-    }
-
-    if anim_t > 0.01 {
-        let row_h = 28.0;
-        let max_h = ((options.len() as f32) * row_h + 6.0).min(190.0);
-        let cur_h = (max_h * ease_out_cubic(anim_t)).max(4.0);
-        let screen = ui.ctx().screen_rect();
-        let mut popup_pos = Pos2::new(btn_rect.left(), btn_rect.bottom() + 2.0);
-        if popup_pos.y + max_h > screen.bottom() - 8.0 {
-            popup_pos.y = (btn_rect.top() - cur_h - 2.0).max(8.0);
-        }
-
-        let area_resp = egui::Area::new(Id::new(format!("{id_str}_popup")))
-            .order(egui::Order::Tooltip)
-            .fixed_pos(popup_pos)
-            .show(ui.ctx(), |ui| {
-                ui.set_opacity(anim_t);
-                egui::Frame::none()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border_strong))
-                    .rounding(Rounding::same(10.0))
-                    .shadow(egui::Shadow {
-                        offset: Vec2::new(0.0, 8.0),
-                        blur: 20.0,
-                        spread: 0.0,
-                        color: Color32::from_black_alpha(75),
-                    })
-                    .inner_margin(Margin::same(4.0))
-                    .show(ui, |ui| {
-                        ui.set_width(width - 8.0);
-                        ui.set_max_height(cur_h);
-                        egui::ScrollArea::vertical()
-                            .id_salt(format!("{id_str}_scroll"))
-                            .max_height(cur_h)
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                for (val, label) in options {
-                                    let is_sel = val == selected;
-                                    let (r, resp) = ui.allocate_exact_size(
-                                        Vec2::new(ui.available_width(), row_h - 2.0),
-                                        Sense::click(),
-                                    );
-                                    let bg = if is_sel {
-                                        p.inv_bg
-                                    } else if resp.hovered() {
-                                        p.panel_alt
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    let fg = if is_sel { p.inv_ink } else { p.ink };
-                                    ui.painter().rect_filled(r, 6.0, bg);
-                                    let g = ui.painter().layout_no_wrap(
-                                        label.clone(),
-                                        font.clone(),
-                                        fg,
-                                    );
-                                    ui.painter()
-                                        .with_clip_rect(r.shrink2(Vec2::new(6.0, 0.0)))
-                                        .galley(
-                                            Pos2::new(
-                                                r.left() + 6.0,
-                                                r.center().y - g.size().y * 0.5,
-                                            ),
-                                            g,
-                                            fg,
-                                        );
-                                    if resp.clicked() {
-                                        *selected = val.clone();
-                                        *open_dropdown = None;
-                                    }
-                                }
-                            });
-                    });
-            });
-
-        // Cerrar al hacer clic fuera del dropdown
-        if is_open && ui.ctx().input(|i| i.pointer.any_pressed()) {
-            if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-                if !btn_rect.contains(pos) && !area_resp.response.rect.contains(pos) {
-                    *open_dropdown = None;
-                }
+/// Inicializa el registro estructurado en `%LOCALAPPDATA%\MonoDrop\logs\monodrop.log`
+/// sin abrir ventana de consola en Windows.
+fn init_logging() {
+    let log_dir = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("MonoDrop")
+        .join("logs");
+    if fs::create_dir_all(&log_dir).is_ok() {
+        let log_path = log_dir.join("monodrop.log");
+        // Rotar si supera 2 MB para mantener el disco limpio
+        if let Ok(meta) = fs::metadata(&log_path) {
+            if meta.len() > 2 * 1024 * 1024 {
+                let _ = fs::rename(&log_path, log_dir.join("monodrop.prev.log"));
             }
         }
-    }
-}
-
-fn draw_monodrop_logo(ui: &mut Ui, size: f32) {
-    let (base_rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let hov = ui.ctx().animate_value_with_time(
-        Id::new(format!("logo_hov_{:?}", base_rect.min)),
-        if resp.hovered() { 1.0_f32 } else { 0.0_f32 },
-        0.18,
-    );
-    let rect = base_rect.translate(Vec2::new(0.0, -1.5 * hov));
-    let painter = ui.painter();
-    let r = size * 0.25;
-    painter.rect_filled(rect, Rounding::same(r), Color32::from_rgb(18, 18, 18));
-    painter.rect_stroke(
-        rect.shrink(0.8),
-        Rounding::same(r),
-        Stroke::new(1.4_f32, Color32::from_rgb(245, 245, 242)),
-    );
-
-    let fg = Color32::from_rgb(245, 245, 242);
-    let cx = rect.center().x;
-    let y0 = rect.top();
-    let x0 = rect.left();
-    let arrow_dy = hov * 1.6;
-
-    // Flecha redondeada con micro-rebote en hover
-    let stroke = Stroke::new((size * 0.085).max(1.8), fg);
-    painter.line_segment(
-        [
-            Pos2::new(cx, y0 + size * 0.26 + arrow_dy),
-            Pos2::new(cx, y0 + size * 0.58 + arrow_dy),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(x0 + size * 0.34, y0 + size * 0.46 + arrow_dy),
-            Pos2::new(cx, y0 + size * 0.60 + arrow_dy),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(x0 + size * 0.66, y0 + size * 0.46 + arrow_dy),
-            Pos2::new(cx, y0 + size * 0.60 + arrow_dy),
-        ],
-        stroke,
-    );
-    // Bandeja en U
-    let tray = Stroke::new((size * 0.078).max(1.6), fg);
-    let lx = x0 + size * 0.27;
-    let rx = x0 + size * 0.73;
-    let ty = y0 + size * 0.65;
-    let by = y0 + size * 0.75;
-    painter.line_segment([Pos2::new(lx, ty), Pos2::new(lx, by)], tray);
-    painter.line_segment([Pos2::new(lx, by), Pos2::new(rx, by)], tray);
-    painter.line_segment([Pos2::new(rx, by), Pos2::new(rx, ty)], tray);
-}
-
-fn draw_status_pill(
-    ui: &mut Ui,
-    p: Palette,
-    text: &str,
-    dot_col: Color32,
-    border_col: Color32,
-    text_col: Color32,
-) {
-    let font = egui::FontId::new(11.0, FontFamily::Monospace);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font, text_col);
-    let total_w = galley.size().x + 30.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 30.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 8.0, p.panel);
-    painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, border_col));
-
-    painter.circle_filled(Pos2::new(rect.left() + 13.0, rect.center().y), 3.5, dot_col);
-    painter.galley(
-        Pos2::new(rect.left() + 22.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        text_col,
-    );
-}
-
-fn draw_sliding_segmented(
-    ui: &mut Ui,
-    p: Palette,
-    w: f32,
-    is_audio: &mut bool,
-    left_label: &str,
-    right_label: &str,
-) {
-    let gap = 8.0;
-    let btn_w = (w - gap) * 0.5;
-    let h = 36.0;
-
-    let anim_audio = ui.ctx().animate_value_with_time(
-        Id::new("mode_toggle_anim"),
-        if *is_audio { 1.0_f32 } else { 0.0_f32 },
-        0.18,
-    );
-
-    let mix_color = |a: Color32, b: Color32, t: f32| -> Color32 {
-        let m = |x: u8, y: u8| {
-            ((x as f32) + ((y as f32) - (x as f32)) * t)
-                .round()
-                .clamp(0.0, 255.0) as u8
-        };
-        Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
-    };
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-
-        // Botón izquierdo: VIDEO + AUDIO
-        let left_active = 1.0 - anim_audio;
-        let (l_rect, l_resp) = ui.allocate_exact_size(Vec2::new(btn_w, h), Sense::click());
-        let l_bg = mix_color(p.panel_alt, p.inv_bg, left_active);
-        let l_fg = mix_color(p.muted, p.inv_ink, left_active);
-        let l_border = if l_resp.hovered() || !*is_audio {
-            p.ink
-        } else {
-            p.border_strong
-        };
-        ui.painter().rect_filled(l_rect, 10.0, l_bg);
-        ui.painter()
-            .rect_stroke(l_rect, 10.0, Stroke::new(1.0_f32, l_border));
-        ui.painter().text(
-            l_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            left_label,
-            egui::FontId::new(12.0, FontFamily::Monospace),
-            l_fg,
-        );
-        if l_resp.clicked() {
-            *is_audio = false;
-        }
-
-        // Botón derecho: SOLO AUDIO
-        let right_active = anim_audio;
-        let (r_rect, r_resp) = ui.allocate_exact_size(Vec2::new(btn_w, h), Sense::click());
-        let r_bg = mix_color(p.panel_alt, p.inv_bg, right_active);
-        let r_fg = mix_color(p.muted, p.inv_ink, right_active);
-        let r_border = if r_resp.hovered() || *is_audio {
-            p.ink
-        } else {
-            p.border_strong
-        };
-        ui.painter().rect_filled(r_rect, 10.0, r_bg);
-        ui.painter()
-            .rect_stroke(r_rect, 10.0, Stroke::new(1.0_f32, r_border));
-        ui.painter().text(
-            r_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            right_label,
-            egui::FontId::new(12.0, FontFamily::Monospace),
-            r_fg,
-        );
-        if r_resp.clicked() {
-            *is_audio = true;
-        }
-    });
-}
-
-fn draw_editorial_progress(
-    ui: &mut Ui,
-    p: Palette,
-    progress: f32,
-    active: bool,
-    done: bool,
-    is_err: bool,
-) {
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 7.0), Sense::hover());
-    let painter = ui.painter();
-
-    painter.rect_filled(rect, 4.0, p.panel_alt);
-    painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, p.border));
-
-    let fill_w = (rect.width() * progress.clamp(0.0, 1.0)).max(if active { 4.0 } else { 0.0 });
-    if fill_w <= 0.0 {
-        return;
-    }
-    let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-    let color = if done {
-        p.ok
-    } else if is_err {
-        p.err
-    } else {
-        p.ink
-    };
-
-    if active {
-        let clipped = painter.with_clip_rect(fill_rect);
-        let time = ui.ctx().input(|i| i.time) as f32;
-        let offset = (time * 32.0) % 14.0;
-        let mut x = fill_rect.left() - 14.0 + offset;
-        while x < fill_rect.right() + 14.0 {
-            clipped.line_segment(
-                [
-                    Pos2::new(x, fill_rect.bottom()),
-                    Pos2::new(x + 7.0, fill_rect.top()),
-                ],
-                Stroke::new(4.0_f32, color),
-            );
-            x += 14.0;
-        }
-    } else {
-        painter.rect_filled(fill_rect, 4.0, color);
-    }
-}
-
-fn icon_square_btn<F>(ui: &mut Ui, p: Palette, tooltip: &str, draw: F) -> bool
-where
-    F: FnOnce(&egui::Painter, Rect, Color32),
-{
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-    let hov = ui.ctx().animate_value_with_time(
-        Id::new(format!("icon_hov_{tooltip}")),
-        if resp.hovered() { 1.0_f32 } else { 0.0_f32 },
-        0.14,
-    );
-    let bg = lerp_color(p.panel, p.inv_bg, hov);
-    let fg = lerp_color(p.ink, p.inv_ink, hov);
-    let border = lerp_color(p.border, p.inv_bg, hov);
-    let painter = ui.painter();
-    painter.rect_filled(rect, 8.0, bg);
-    painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, border));
-    draw(painter, rect, fg);
-    resp.on_hover_text(tooltip).clicked()
-}
-
-fn primary_btn(text: &str, p: Palette, size: f32) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(text.to_string())
-            .family(FontFamily::Monospace)
-            .size(size)
-            .strong()
-            .color(p.inv_ink),
-    )
-    .fill(p.inv_bg)
-    .stroke(Stroke::new(1.0_f32, p.inv_bg))
-    .rounding(Rounding::same(6.0))
-}
-
-fn secondary_btn(text: &str, p: Palette, size: f32) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(text.to_string())
-            .family(FontFamily::Monospace)
-            .size(size)
-            .strong()
-            .color(p.ink),
-    )
-    .fill(p.panel_alt)
-    .stroke(Stroke::new(1.0_f32, p.border))
-    .rounding(Rounding::same(6.0))
-}
-
-fn summarize_release_notes(raw: &str) -> Vec<String> {
-    let mut items = Vec::new();
-    let mut skip_section = false;
-    for raw_line in raw.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('#') {
-            let heading = line.trim_start_matches('#').trim().to_lowercase();
-            skip_section = heading.contains("descarga") || heading.contains("download");
-            continue;
-        }
-        if skip_section {
-            continue;
-        }
-        let bullet = line
-            .strip_prefix("- ")
-            .or_else(|| line.strip_prefix("* "))
-            .or_else(|| line.strip_prefix("• "));
-        let Some(content) = bullet else {
-            continue;
-        };
-        let cleaned = strip_markdown_inline(content);
-        if cleaned.is_empty() {
-            continue;
-        }
-        let short = if let Some((head, _)) = cleaned.split_once(':') {
-            let h = head.trim();
-            if h.chars().count() >= 10 && h.chars().count() <= 72 {
-                h.to_string()
-            } else {
-                truncate_chars(&cleaned, 76)
-            }
-        } else {
-            truncate_chars(&cleaned, 76)
-        };
-        items.push(short);
-        if items.len() >= 5 {
-            break;
+        if let Ok(file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_target(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
         }
     }
-    if items.is_empty() {
-        for raw_line in raw.lines() {
-            let cleaned = strip_markdown_inline(raw_line.trim().trim_start_matches('#').trim());
-            if !cleaned.is_empty() {
-                items.push(truncate_chars(&cleaned, 76));
-                if items.len() >= 3 {
-                    break;
-                }
-            }
-        }
-    }
-    items
-}
-
-fn strip_markdown_inline(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '[' {
-            if let Some(close_b) = chars[i + 1..].iter().position(|&c| c == ']') {
-                let close_idx = i + 1 + close_b;
-                if close_idx + 1 < chars.len() && chars[close_idx + 1] == '(' {
-                    if let Some(close_p) = chars[close_idx + 2..].iter().position(|&c| c == ')') {
-                        for &c in &chars[i + 1..close_idx] {
-                            if c != '`' && c != '*' {
-                                out.push(c);
-                            }
-                        }
-                        i = close_idx + 2 + close_p + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        let c = chars[i];
-        if c != '`' && c != '*' && c != '_' {
-            out.push(c);
-        }
-        i += 1;
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut it = s.chars();
-    let head: String = it.by_ref().take(max_chars).collect();
-    if it.next().is_some() {
-        format!("{}...", head.trim_end())
-    } else {
-        head
-    }
-}
-
-fn mono_label(ui: &mut Ui, p: Palette, text: &str) {
-    ui.label(
-        RichText::new(text)
-            .family(FontFamily::Monospace)
-            .size(10.5)
-            .strong()
-            .color(p.muted),
-    );
-    ui.add_space(2.0);
-}
-
-fn solid_tag(ui: &mut Ui, p: Palette, text: &str) {
-    egui::Frame::none()
-        .fill(p.inv_bg)
-        .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(6.0, 2.0))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .family(FontFamily::Monospace)
-                    .size(10.0)
-                    .strong()
-                    .color(p.inv_ink),
-            );
-        });
-}
-
-fn outline_tag(ui: &mut Ui, p: Palette, text: &str) {
-    egui::Frame::none()
-        .stroke(Stroke::new(1.0_f32, p.border_strong))
-        .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(6.0, 2.0))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .family(FontFamily::Monospace)
-                    .size(10.0)
-                    .strong()
-                    .color(p.ink),
-            );
-        });
-}
-
-fn lang_needs_cjk(lang: Lang) -> bool {
-    matches!(lang, Lang::ZhCn | Lang::ZhTw | Lang::Ja)
-}
-
-fn configure_fonts(ctx: &egui::Context, load_cjk: bool) {
-    let mut fonts = FontDefinitions::default();
-
-    // Una sola fuente minimalista principal para toda la app (Segoe UI Variable en Win11 o Segoe UI en Win10)
-    // compartida entre Proportional y Monospace para total armonía tipográfica.
-    let ui_font_candidates = [
-        r"C:\Windows\Fonts\SegUIVar.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-    ];
-    for path in ui_font_candidates {
-        if let Ok(bytes) = fs::read(path) {
-            fonts
-                .font_data
-                .insert("ui_sans".into(), FontData::from_owned(bytes));
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "ui_sans".into());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .insert(0, "ui_sans".into());
-            break;
-        }
-    }
-
-    // Segunda fuente: respaldo universal CJK (Chino simplificado, tradicional y Japonés)
-    // cargada bajo demanda para mantener la RAM mínima y garantizar 0 caracteres faltantes en cualquier país.
-    if load_cjk {
-        let cjk_candidates = [
-            r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\YuGothR.ttc",
-            r"C:\Windows\Fonts\msjh.ttc",
-            r"C:\Windows\Fonts\meiryo.ttc",
-            r"C:\Windows\Fonts\simsun.ttc",
-            r"C:\Windows\Fonts\malgun.ttf",
-        ];
-        for path in cjk_candidates {
-            if let Ok(bytes) = fs::read(path) {
-                fonts
-                    .font_data
-                    .insert("cjk_fallback".into(), FontData::from_owned(bytes));
-                fonts
-                    .families
-                    .entry(FontFamily::Proportional)
-                    .or_default()
-                    .push("cjk_fallback".into());
-                fonts
-                    .families
-                    .entry(FontFamily::Monospace)
-                    .or_default()
-                    .push("cjk_fallback".into());
-                break;
-            }
-        }
-    }
-
-    ctx.set_fonts(fonts);
 }
 
 fn main() -> eframe::Result<()> {
+    init_logging();
+    info!("starting MonoDrop v{APP_VERSION}");
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            return Err(eframe::Error::AppCreation(Box::new(err)));
+        }
+    };
+
     let icon = egui::IconData {
         rgba: WINDOW_ICON_RGBA.to_vec(),
         width: 64,
@@ -3548,31 +2746,15 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let mut rt_opt = Some(rt);
     eframe::run_native(
         "MonoDrop",
         options,
-        Box::new(|cc| Ok(Box::new(MonoDropApp::new(cc)))),
+        Box::new(move |cc| {
+            let runtime = rt_opt
+                .take()
+                .ok_or_else(|| std::io::Error::other("runtime already consumed"))?;
+            Ok(Box::new(MonoDropApp::new(cc, runtime)))
+        }),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::summarize_release_notes;
-
-    #[test]
-    fn test_summarize_release_notes_cleans_markdown() {
-        let md = "## Novedades v2.3.0\n\
-                  - **Diseño moderno redondeado**: bordes suaves y paleta refinada.\n\
-                  - **Video sin audio (`MUTE`)**: casilla para descargar solo pista de video.\n\
-                  ### Descarga\n\
-                  - `install.exe`: instalador de Windows.\n";
-        let summary = summarize_release_notes(md);
-        assert_eq!(
-            summary,
-            vec![
-                "Diseño moderno redondeado".to_string(),
-                "Video sin audio (MUTE)".to_string(),
-            ]
-        );
-    }
 }
