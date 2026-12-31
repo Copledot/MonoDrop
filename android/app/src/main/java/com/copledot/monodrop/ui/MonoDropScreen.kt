@@ -894,7 +894,7 @@ private fun DownloadTab(
                             MonoDropdown(
                                 label = t.format,
                                 selectedValue = videoFormat,
-                                options = listOf("mp4" to "MP4", "mkv" to "MKV", "webm" to "WEBM"),
+                                options = listOf("mp4" to "MP4", "mkv" to "MKV", "webm" to "WEBM", "gif" to "GIF"),
                                 onSelect = onVideoFormatChange,
                                 modifier = Modifier.weight(1f)
                             )

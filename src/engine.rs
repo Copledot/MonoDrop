@@ -52,6 +52,29 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Determina si un error de `yt-dlp` es transitorio/recuperable (caché en frío, HTTP 403,
+/// timeout, corte de red, etc.) frente a errores permanentes (video privado, 404, cookies).
+pub fn is_retryable_error(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    let permanent = [
+        "private video",
+        "video unavailable",
+        "this video has been removed",
+        "has been removed by the uploader",
+        "sign in to confirm your age",
+        "sign in to confirm you",
+        "unsupported url",
+        "could not copy",
+        "cookie",
+        "http error 404",
+        "http error 410",
+        "members-only",
+        "join this channel",
+        "drm protected",
+    ];
+    !permanent.iter().any(|p| lower.contains(p))
+}
+
 /// Valida que una URL use esquema HTTP/HTTPS y no pueda interpretarse como flag de CLI.
 pub fn is_valid_http_url(url: &str) -> bool {
     let u = url.trim();
@@ -826,12 +849,17 @@ pub fn build_ytdlp_args(job: &DownloadJob, ffmpeg_dir: &Path, clear_cache: bool)
         } else {
             job.retries.trim().to_string()
         },
+        "--fragment-retries".to_string(),
+        "5".to_string(),
+        "--socket-timeout".to_string(),
+        "20".to_string(),
         "-o".to_string(),
         output_template,
     ];
 
     if clear_cache {
         args.push("--rm-cache-dir".into());
+        args.push("--no-cache-dir".into());
     }
 
     if !job.rate_limit.trim().is_empty() && job.rate_limit != "unlimited" {
@@ -875,7 +903,9 @@ pub fn build_ytdlp_args(job: &DownloadJob, ffmpeg_dir: &Path, clear_cache: bool)
         }
     } else {
         let container = job.format.as_str();
-        let format_expr = if job.video_no_audio {
+        let is_gif = container == "gif";
+        let video_only = job.video_no_audio || is_gif;
+        let format_expr = if video_only {
             if let Ok(max_h) = job.quality.parse::<u32>() {
                 if container == "mp4" {
                     format!(
@@ -904,7 +934,15 @@ pub fn build_ytdlp_args(job: &DownloadJob, ffmpeg_dir: &Path, clear_cache: bool)
         };
 
         args.extend(["-f".into(), format_expr]);
-        if job.video_no_audio {
+        if is_gif {
+            args.extend([
+                "--recode-video".into(),
+                "gif".into(),
+                "--postprocessor-args".into(),
+                "VideoConvertor+ffmpeg_o:-vf fps=15,scale=min(720\\,iw):-1:flags=lanczos -an -loop 0"
+                    .into(),
+            ]);
+        } else if job.video_no_audio {
             args.extend([
                 "--remux-video".into(),
                 container.into(),
@@ -914,11 +952,11 @@ pub fn build_ytdlp_args(job: &DownloadJob, ffmpeg_dir: &Path, clear_cache: bool)
         } else {
             args.extend(["--merge-output-format".into(), container.into()]);
         }
-        if job.embed_metadata {
+        if job.embed_metadata && !is_gif {
             args.push("--add-metadata".into());
         }
 
-        if job.embed_subs {
+        if job.embed_subs && !is_gif {
             args.extend([
                 "--write-subs".into(),
                 "--write-auto-subs".into(),
@@ -989,6 +1027,38 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
         }
     }
     let _slot_guard = SlotGuard(core.clone());
+
+    // Si los motores se están descargando/actualizando o aún faltan, esperar/preparar antes de fallar.
+    if lock_unpoisoned(&core.setup).running || !core.engines_ready() {
+        if !lock_unpoisoned(&core.setup).running && !core.engines_ready() {
+            run_setup_tools(core.clone(), false).await;
+        } else {
+            for _ in 0..480 {
+                if !lock_unpoisoned(&core.setup).running {
+                    break;
+                }
+                if lock_unpoisoned(&core.stop_reasons).contains_key(&job_id) {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
+                    _ = stop_notify.notified() => break,
+                }
+            }
+        }
+        if lock_unpoisoned(&core.stop_reasons).contains_key(&job_id) {
+            lock_unpoisoned(&core.job_stops).remove(&job_id);
+            let reason = lock_unpoisoned(&core.stop_reasons).remove(&job_id);
+            update_job(&core, &job_id, |j| {
+                j.status = match reason {
+                    Some(StopReason::Pause) => JobStatus::Paused,
+                    _ => JobStatus::Cancelled,
+                };
+            });
+            core.persist_history();
+            return;
+        }
+    }
 
     let Some(ytdlp) = core.ytdlp_path() else {
         lock_unpoisoned(&core.job_stops).remove(&job_id);
@@ -1080,6 +1150,7 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
                         || line.starts_with("[Metadata]")
                         || line.starts_with("[EmbedThumbnail]")
                         || line.starts_with("[VideoRemuxer]")
+                        || line.starts_with("[VideoConvertor]")
                     {
                         update_job(&core_out, &jid_out, |j| {
                             j.status = JobStatus::Processing;
@@ -1125,8 +1196,12 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
         if final_ok || lock_unpoisoned(&core.stop_reasons).contains_key(&job_id) {
             break;
         }
-        if attempt == 0 && final_stderr.contains("HTTP Error 403") {
-            warn!("job {job_id} hit HTTP 403; retrying once with --rm-cache-dir");
+        if attempt == 0 && is_retryable_error(&final_stderr) {
+            warn!("job {job_id} failed on first attempt; retrying automatically with clean cache");
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(700)) => {},
+                _ = stop_notify.notified() => break,
+            }
             continue;
         }
         break;
@@ -1675,6 +1750,25 @@ mod tests {
     }
 
     #[test]
+    fn test_is_retryable_error() {
+        assert!(is_retryable_error(
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ));
+        assert!(is_retryable_error("ERROR: Unable to extract nsig function"));
+        assert!(is_retryable_error("ERROR: Read timed out"));
+        assert!(!is_retryable_error(
+            "ERROR: Private video. Sign in if you've been granted access"
+        ));
+        assert!(!is_retryable_error("ERROR: Video unavailable"));
+        assert!(!is_retryable_error(
+            "ERROR: Unsupported URL: https://example.com"
+        ));
+        assert!(!is_retryable_error(
+            "ERROR: Could not copy Chrome cookie database"
+        ));
+    }
+
+    #[test]
     fn test_url_and_proxy_validation() {
         assert!(is_valid_http_url("https://youtu.be/dQw4w9WgXcQ"));
         assert!(!is_valid_http_url("--exec calc.exe"));
@@ -1726,5 +1820,15 @@ mod tests {
         let len = args.len();
         assert_eq!(args[len - 2], "--");
         assert_eq!(args[len - 1], "https://example.com/v");
+
+        // modo GIF usa recode-video gif sin metadata ni subtítulos
+        let mut gif_job = job.clone();
+        gif_job.format = "gif".into();
+        gif_job.video_no_audio = false;
+        gif_job.embed_subs = true;
+        let gif_args = build_ytdlp_args(&gif_job, Path::new("bin"), false);
+        assert!(gif_args.contains(&"--recode-video".to_string()));
+        assert!(gif_args.contains(&"gif".to_string()));
+        assert!(!gif_args.contains(&"--embed-subs".to_string()));
     }
 }

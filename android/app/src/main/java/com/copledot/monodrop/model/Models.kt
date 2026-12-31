@@ -87,6 +87,26 @@ data class DownloadJob(
  * para pruebas unitarias rápidas en JVM).
  */
 object UrlUtils {
+    fun isRetryableError(message: String): Boolean {
+        val lower = message.lowercase()
+        val permanent = listOf(
+            "private video",
+            "video unavailable",
+            "this video has been removed",
+            "has been removed by the uploader",
+            "sign in to confirm your age",
+            "sign in to confirm you",
+            "unsupported url",
+            "cookie",
+            "http error 404",
+            "http error 410",
+            "members-only",
+            "join this channel",
+            "drm protected"
+        )
+        return permanent.none { it in lower }
+    }
+
     fun isValidHttpUrl(url: String): Boolean {
         val u = url.trim()
         return (u.startsWith("http://") || u.startsWith("https://")) &&

@@ -48,6 +48,16 @@ class UrlUtilsTest {
     }
 
     @Test
+    fun classifiesRetryableVsPermanentErrors() {
+        assertTrue(UrlUtils.isRetryableError("ERROR: HTTP Error 403: Forbidden"))
+        assertTrue(UrlUtils.isRetryableError("ERROR: Read timed out"))
+        assertTrue(UrlUtils.isRetryableError("ERROR: Unable to extract nsig"))
+        assertFalse(UrlUtils.isRetryableError("ERROR: Private video"))
+        assertFalse(UrlUtils.isRetryableError("ERROR: Video unavailable"))
+        assertFalse(UrlUtils.isRetryableError("ERROR: Unsupported URL"))
+    }
+
+    @Test
     fun summarizesGithubReleaseMarkdownCleanly() {
         val md = "## Novedades v1.1.0\n" +
             "- **Animaciones Material Expressive**: transiciones elásticas.\n" +

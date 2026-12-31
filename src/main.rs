@@ -1165,6 +1165,7 @@ impl eframe::App for MonoDropApp {
                                                         ("mp4".into(), t.opt_mp4.into()),
                                                         ("mkv".into(), t.opt_mkv.into()),
                                                         ("webm".into(), t.opt_webm.into()),
+                                                        ("gif".into(), "GIF".into()),
                                                     ];
                                                     editorial_dropdown(
                                                         ui,

@@ -28,7 +28,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -74,26 +76,44 @@ class DownloadEngine(private val context: Context) {
     private val _updateState = MutableStateFlow(UpdateState())
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
 
+    private val initMutex = Mutex()
+
     @Volatile
     private var semaphore = Semaphore(_settings.value.maxConcurrent.coerceIn(1, 3))
 
     init {
         stagingRoot.mkdirs()
+        scope.launch { ensureEngineReady() }
         scope.launch {
+            delay(2000L)
+            checkAppUpdates()
+        }
+    }
+
+    /**
+     * Garantiza que `yt-dlp` y `FFmpeg` estén inicializados antes de cualquier descarga.
+     * Si la inicialización sigue en curso, la llamada espera de forma segura sin fallar;
+     * si falló por un bloqueo transitorio al arrancar, reintenta automáticamente.
+     */
+    private suspend fun ensureEngineReady(): Boolean = initMutex.withLock {
+        if (_engineReady.value) return true
+        var lastErr: Throwable? = null
+        for (attempt in 0..1) {
             try {
                 YoutubeDL.getInstance().init(context)
                 FFmpeg.getInstance().init(context)
                 _engineReady.value = true
                 _engineError.value = null
+                return true
             } catch (t: Throwable) {
-                Log.e(tag, "Failed initializing yt-dlp/FFmpeg", t)
-                _engineError.value = t.message ?: "Error inicializando motor"
+                lastErr = t
+                Log.w(tag, "Engine init attempt ${attempt + 1} failed", t)
+                if (attempt == 0) delay(500L)
             }
         }
-        scope.launch {
-            delay(2000L)
-            checkAppUpdates()
-        }
+        Log.e(tag, "Failed initializing yt-dlp/FFmpeg", lastErr)
+        _engineError.value = lastErr?.message ?: "Error inicializando motor"
+        false
     }
 
     /**
@@ -293,9 +313,12 @@ class DownloadEngine(private val context: Context) {
     }
 
     private suspend fun runJob(job: DownloadJob) {
-        if (!_engineReady.value) {
+        if (!ensureEngineReady()) {
             updateJob(job.id) {
-                it.copy(status = JobStatus.ERROR, error = "Motor yt-dlp aún no está listo.")
+                it.copy(
+                    status = JobStatus.ERROR,
+                    error = _engineError.value ?: "Motor yt-dlp aún no está listo."
+                )
             }
             return
         }
@@ -306,23 +329,23 @@ class DownloadEngine(private val context: Context) {
 
             updateJob(job.id) { it.copy(status = JobStatus.DOWNLOADING, error = "") }
 
-            val workDir = File(stagingRoot, job.id).apply {
-                deleteRecursively()
-                mkdirs()
-            }
+            val workDir = File(stagingRoot, job.id)
 
             var lastError: String? = null
             var succeeded = false
 
-            // Intento normal + reintento automático con --rm-cache-dir ante HTTP 403
+            // Intento normal + reintento automático silencioso con caché limpia ante fallos transitorios
             for (attempt in 0..1) {
+                workDir.deleteRecursively()
+                workDir.mkdirs()
                 val request = buildRequest(job, workDir, clearCache = attempt > 0)
                 try {
                     YoutubeDL.getInstance().execute(request, job.id) { progress, etaInSeconds, line ->
                         val p = (progress / 100f).coerceIn(0f, 1f)
                         val isProc = line.startsWith("[ExtractAudio]") ||
                             line.startsWith("[Merger]") ||
-                            line.startsWith("[VideoRemuxer]")
+                            line.startsWith("[VideoRemuxer]") ||
+                            line.startsWith("[VideoConvertor]")
                         updateJob(job.id, persist = false) { prev ->
                             prev.copy(
                                 status = if (isProc) JobStatus.PROCESSING else JobStatus.DOWNLOADING,
@@ -336,8 +359,10 @@ class DownloadEngine(private val context: Context) {
                 } catch (e: Exception) {
                     val msg = e.message.orEmpty()
                     lastError = msg
-                    if (attempt == 0 && msg.contains("HTTP Error 403", ignoreCase = true)) {
-                        Log.w(tag, "Job ${job.id} hit HTTP 403; retrying with --rm-cache-dir")
+                    val cancelled = _jobs.value.firstOrNull { it.id == job.id }?.status == JobStatus.CANCELLED
+                    if (!cancelled && attempt == 0 && UrlUtils.isRetryableError(msg)) {
+                        Log.w(tag, "Job ${job.id} failed on first attempt; retrying automatically with clean cache")
+                        delay(700L)
                         continue
                     }
                     break
@@ -397,10 +422,14 @@ class DownloadEngine(private val context: Context) {
         val req = YoutubeDLRequest(job.url)
         req.addOption("--continue")
         req.addOption("--no-warnings")
+        req.addOption("--retries", "5")
+        req.addOption("--fragment-retries", "5")
+        req.addOption("--socket-timeout", "20")
         req.addOption("-o", File(workDir, "%(title).120B.%(ext)s").absolutePath)
 
         if (clearCache) {
             req.addOption("--rm-cache-dir")
+            req.addOption("--no-cache-dir")
         }
         if (job.rateLimit.isNotBlank() && job.rateLimit != "unlimited") {
             req.addOption("--limit-rate", job.rateLimit)
@@ -426,15 +455,17 @@ class DownloadEngine(private val context: Context) {
             }
         } else {
             val container = job.format
+            val isGif = container == "gif"
+            val videoOnly = job.videoNoAudio || isGif
             val maxH = job.quality.toIntOrNull()
             val formatExpr = when {
-                job.videoNoAudio && maxH != null && container == "mp4" ->
+                videoOnly && maxH != null && container == "mp4" ->
                     "bestvideo[height<=$maxH][ext=mp4]/bestvideo[height<=$maxH]/best[height<=$maxH]/best"
-                job.videoNoAudio && maxH != null ->
+                videoOnly && maxH != null ->
                     "bestvideo[height<=$maxH]/best[height<=$maxH]/best"
-                job.videoNoAudio && container == "mp4" ->
+                videoOnly && container == "mp4" ->
                     "bestvideo[ext=mp4]/bestvideo/best"
-                job.videoNoAudio ->
+                videoOnly ->
                     "bestvideo/best"
                 maxH != null && container == "mp4" ->
                     "bestvideo[height<=$maxH][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$maxH]+bestaudio/best[height<=$maxH]/best"
@@ -446,16 +477,22 @@ class DownloadEngine(private val context: Context) {
                     "bestvideo+bestaudio/best"
             }
             req.addOption("-f", formatExpr)
-            if (job.videoNoAudio) {
+            if (isGif) {
+                req.addOption("--recode-video", "gif")
+                req.addOption(
+                    "--postprocessor-args",
+                    "VideoConvertor+ffmpeg_o:-vf fps=15,scale=min(720\\,iw):-1:flags=lanczos -an -loop 0"
+                )
+            } else if (job.videoNoAudio) {
                 req.addOption("--remux-video", container)
                 req.addOption("--postprocessor-args", "VideoRemuxer+ffmpeg_o:-an")
             } else {
                 req.addOption("--merge-output-format", container)
             }
-            if (job.embedMetadata) {
+            if (job.embedMetadata && !isGif) {
                 req.addOption("--add-metadata")
             }
-            if (job.embedSubs) {
+            if (job.embedSubs && !isGif) {
                 req.addOption("--write-subs")
                 req.addOption("--write-auto-subs")
                 req.addOption("--sub-langs", "es.*,en.*")
@@ -516,6 +553,7 @@ class DownloadEngine(private val context: Context) {
         "mp4" -> "video/mp4"
         "mkv" -> "video/x-matroska"
         "webm" -> "video/webm"
+        "gif" -> "image/gif"
         "mp3" -> "audio/mpeg"
         "m4a", "aac" -> "audio/mp4"
         "flac" -> "audio/flac"
