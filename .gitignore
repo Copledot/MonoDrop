@@ -17,6 +17,13 @@
 *.deb
 *.AppImage
 *.dmg
+*.apk
+
+# Android build artifacts
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
 
 # OS / Editor files
 .DS_Store

@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "monodrop"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "arboard",
  "dirs 5.0.1",

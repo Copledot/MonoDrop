@@ -10,9 +10,9 @@ Descarga videos en hasta 4K o extrae únicamente el audio en el formato que nece
 
 > **[Descargar la última versión desde Releases →](https://github.com/Copledot/MonoDrop/releases/latest)**
 
-1. Entra a [**Releases**](https://github.com/Copledot/MonoDrop/releases/latest) y descarga **`install.exe`** (Windows).
-2. Ejecuta el instalador y sigue el asistente (*Siguiente → Instalar*).
-3. Abre **MonoDrop** desde el Menú Inicio o el Escritorio.
+1. **Windows:** entra a [**Releases**](https://github.com/Copledot/MonoDrop/releases/latest) y descarga **`install.exe`** (o `MonoDrop.exe` portable).
+2. **Android:** descarga **`MonoDrop-android-arm64.apk`** *(recomendado para celulares modernos)* o **`MonoDrop-android-universal.apk`** desde [**Releases**](https://github.com/Copledot/MonoDrop/releases/latest) e instálalo directamente en tu dispositivo.
+3. Abre **MonoDrop** y pega o comparte cualquier enlace.
 
 > **Nota:** Si Windows SmartScreen muestra un aviso por ser una aplicación open source sin firma comercial, haz clic en **Más información → Ejecutar de todas formas**.
 
@@ -39,6 +39,7 @@ Descarga videos en hasta 4K o extrae únicamente el audio en el formato que nece
 - **Motor asíncrono y utilidades:** `tokio`, `reqwest`, `image`, `rfd`, `arboard`, `dirs`
 - **Descarga y conversión multimedia:** `yt-dlp` + `FFmpeg`
 - **Instalador Windows:** Inno Setup 6
+- **App Android (`/android`):** Kotlin 2.0 + Jetpack Compose (Material 3 Expressive) + `youtubedl-android` (`yt-dlp` + `FFmpeg` embebidos) + MediaStore / SAF + Foreground Service
 
 ---
 

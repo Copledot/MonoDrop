@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Halo sutil dentro de la zona segura circular (radio 33dp) -->
+    <path
+        android:fillColor="#1C1C22"
+        android:pathData="M54,24 A30,30 0 1,0 54,84 A30,30 0 1,0 54,24 Z" />
+    <!-- Flecha limpia y proporcionada centrada -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F6F6F4"
+        android:strokeWidth="5.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M54,35 L54,59 M43,49 L54,60 L65,49" />
+    <!-- Bandeja curva minimalista -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F6F6F4"
+        android:strokeWidth="5.0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M37,63 L37,67 C37,70.3 39.7,73 43,73 L65,73 C68.3,73 71,70.3 71,67 L71,63" />
+</vector>
