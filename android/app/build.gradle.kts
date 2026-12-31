@@ -13,8 +13,8 @@ android {
         applicationId = "com.copledot.monodrop"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.5.0"
+        versionCode = 3
+        versionName = "2.5.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -25,14 +25,14 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // Desactivar R8 evita crashes por reflexión en kotlinx.serialization, Jackson y youtubedl-android
+            // (el 95% del peso del APK son los binarios nativos libpython/libffmpeg, no el código DEX).
+            isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Firma con keystore de debug si no hay variables de firma configuradas,
-            // permitiendo instalar el APK directamente desde GitHub Releases.
             signingConfig = signingConfigs.getByName("debug")
         }
         debug {
@@ -95,8 +95,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
 
-    // Motor universal yt-dlp + FFmpeg embebido para Android
-    val ytDlVersion = "0.17.2"
+    // Motor universal yt-dlp + FFmpeg embebido para Android (0.18.1 con soporte 16 KB Android 15/16)
+    val ytDlVersion = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$ytDlVersion")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytDlVersion")
 

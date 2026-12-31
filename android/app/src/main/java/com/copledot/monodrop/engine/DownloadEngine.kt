@@ -85,9 +85,9 @@ class DownloadEngine(private val context: Context) {
                 FFmpeg.getInstance().init(context)
                 _engineReady.value = true
                 _engineError.value = null
-            } catch (e: Exception) {
-                Log.e(tag, "Failed initializing yt-dlp/FFmpeg", e)
-                _engineError.value = e.message ?: "Error inicializando motor"
+            } catch (t: Throwable) {
+                Log.e(tag, "Failed initializing yt-dlp/FFmpeg", t)
+                _engineError.value = t.message ?: "Error inicializando motor"
             }
         }
         scope.launch {
