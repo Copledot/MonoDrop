@@ -87,6 +87,26 @@ data class DownloadJob(
  * para pruebas unitarias rápidas en JVM).
  */
 object UrlUtils {
+    private val twitterStatusRegex = Regex("/status(?:es)?/(\\d{5,})", RegexOption.IGNORE_CASE)
+
+    fun extractTwitterStatusId(url: String): String? {
+        val lower = url.trim().lowercase()
+        if ("twitter.com/" !in lower &&
+            "x.com/" !in lower &&
+            "fxtwitter.com/" !in lower &&
+            "vxtwitter.com/" !in lower &&
+            "fixupx.com/" !in lower
+        ) {
+            return null
+        }
+        return twitterStatusRegex.find(url.trim())?.groupValues?.getOrNull(1)
+    }
+
+    fun isDirectGifUrl(url: String): Boolean {
+        val clean = url.trim().substringBefore('?').substringBefore('#')
+        return clean.lowercase().endsWith(".gif")
+    }
+
     fun isRetryableError(message: String): Boolean {
         val lower = message.lowercase()
         val permanent = listOf(

@@ -48,6 +48,21 @@ class UrlUtilsTest {
     }
 
     @Test
+    fun detectsTwitterStatusIdAndDirectGifUrls() {
+        assertEquals(
+            "1890123456789012345",
+            UrlUtils.extractTwitterStatusId("https://x.com/user/status/1890123456789012345?s=20")
+        )
+        assertEquals(
+            "1234567890123",
+            UrlUtils.extractTwitterStatusId("https://twitter.com/i/status/1234567890123")
+        )
+        assertEquals(null, UrlUtils.extractTwitterStatusId("https://youtu.be/abc123"))
+        assertTrue(UrlUtils.isDirectGifUrl("https://media.tenor.com/abc/demo.gif?itemid=1"))
+        assertFalse(UrlUtils.isDirectGifUrl("https://example.com/video.mp4"))
+    }
+
+    @Test
     fun classifiesRetryableVsPermanentErrors() {
         assertTrue(UrlUtils.isRetryableError("ERROR: HTTP Error 403: Forbidden"))
         assertTrue(UrlUtils.isRetryableError("ERROR: Read timed out"))

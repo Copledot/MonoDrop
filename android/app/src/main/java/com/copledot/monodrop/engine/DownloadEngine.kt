@@ -331,14 +331,15 @@ class DownloadEngine(private val context: Context) {
 
             val workDir = File(stagingRoot, job.id)
 
+            var activeJob = job
             var lastError: String? = null
             var succeeded = false
 
-            // Intento normal + reintento automático silencioso con caché limpia ante fallos transitorios
+            // Intento normal + fallback automático para GIFs de Twitter/X, .gif directo y reintento con caché limpia
             for (attempt in 0..1) {
                 workDir.deleteRecursively()
                 workDir.mkdirs()
-                val request = buildRequest(job, workDir, clearCache = attempt > 0)
+                val request = buildRequest(activeJob, workDir, clearCache = attempt > 0)
                 try {
                     YoutubeDL.getInstance().execute(request, job.id) { progress, etaInSeconds, line ->
                         val p = (progress / 100f).coerceIn(0f, 1f)
@@ -360,10 +361,40 @@ class DownloadEngine(private val context: Context) {
                     val msg = e.message.orEmpty()
                     lastError = msg
                     val cancelled = _jobs.value.firstOrNull { it.id == job.id }?.status == JobStatus.CANCELLED
-                    if (!cancelled && attempt == 0 && UrlUtils.isRetryableError(msg)) {
-                        Log.w(tag, "Job ${job.id} failed on first attempt; retrying automatically with clean cache")
-                        delay(700L)
-                        continue
+                    if (!cancelled && attempt == 0) {
+                        // Fallback 1: tweet de Twitter/X con GIF o video que yt-dlp no detecta sin cookies
+                        val tweetId = UrlUtils.extractTwitterStatusId(activeJob.url)
+                        if (tweetId != null) {
+                            val resolved = resolveTwitterMediaUrl(tweetId)
+                            if (resolved != null) {
+                                Log.i(tag, "Job ${job.id} resolved Twitter/X GIF/media via fallback API")
+                                activeJob = activeJob.copy(url = resolved.first)
+                                if (resolved.second != null) {
+                                    updateJob(job.id, persist = false) { prev ->
+                                        if (prev.title == prev.url || prev.title.isBlank()) {
+                                            prev.copy(title = resolved.second!!)
+                                        } else {
+                                            prev
+                                        }
+                                    }
+                                }
+                                continue
+                            }
+                        }
+                        // Fallback 2: enlace directo a un archivo .gif (Tenor, Giphy, CDN)
+                        if (UrlUtils.isDirectGifUrl(activeJob.url)) {
+                            val saved = downloadDirectGif(activeJob.url, workDir, job.id)
+                            if (saved != null) {
+                                succeeded = true
+                                break
+                            }
+                        }
+                        // Fallback 3: reintento automático silencioso con caché limpia ante fallos transitorios
+                        if (UrlUtils.isRetryableError(msg)) {
+                            Log.w(tag, "Job ${job.id} failed on first attempt; retrying automatically with clean cache")
+                            delay(700L)
+                            continue
+                        }
                     }
                     break
                 }
@@ -417,6 +448,90 @@ class DownloadEngine(private val context: Context) {
             workDir.deleteRecursively()
         }
     }
+
+    /**
+     * Resuelve la URL directa de video/GIF de un tweet vía FxTwitter (con respaldo VxTwitter)
+     * cuando `yt-dlp` reporta que no encuentra video en un tweet con `animated_gif`.
+     */
+    private fun resolveTwitterMediaUrl(tweetId: String): Pair<String, String?>? {
+        fun fetchJson(endpoint: String): JSONObject? = runCatching {
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("User-Agent", "MonoDrop-Android/${BuildConfig.VERSION_NAME}")
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode !in 200..299) return@runCatching null
+            JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        }.getOrNull()
+
+        // 1) FxTwitter
+        fetchJson("https://api.fxtwitter.com/status/$tweetId")?.optJSONObject("tweet")?.let { tweet ->
+            val author = tweet.optJSONObject("author")?.optString("screen_name").orEmpty().ifBlank { "x" }
+            val text = tweet.optString("text", "").trim()
+            val title = if (text.isBlank()) "@$author ($tweetId)" else "@$author - ${text.take(60)}"
+
+            val directSources = listOfNotNull(
+                tweet.optJSONObject("media")?.optJSONArray("videos")?.optJSONObject(0)?.optString("url"),
+                tweet.optJSONObject("quote")?.optJSONObject("media")?.optJSONArray("videos")?.optJSONObject(0)?.optString("url")
+            )
+            directSources.firstOrNull { UrlUtils.isValidHttpUrl(it) }?.let { return it to title }
+
+            val allMedia = tweet.optJSONObject("media")?.optJSONArray("all")
+            if (allMedia != null) {
+                for (i in 0 until allMedia.length()) {
+                    val item = allMedia.optJSONObject(i) ?: continue
+                    val kind = item.optString("type", "")
+                    val url = item.optString("url", "")
+                    if ((kind == "gif" || kind == "video") && UrlUtils.isValidHttpUrl(url)) {
+                        return url to title
+                    }
+                }
+            }
+        }
+
+        // 2) Respaldo VxTwitter
+        fetchJson("https://api.vxtwitter.com/Twitter/status/$tweetId")?.let { data ->
+            val author = data.optString("user_screen_name", "").ifBlank { "x" }
+            val title = "@$author ($tweetId)"
+            val arrays = listOfNotNull(
+                data.optJSONArray("media_extended"),
+                data.optJSONObject("qrt")?.optJSONArray("media_extended")
+            )
+            for (arr in arrays) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val kind = item.optString("type", "")
+                    val url = item.optString("url", "")
+                    if ((kind == "gif" || kind == "video") && UrlUtils.isValidHttpUrl(url)) {
+                        return url to title
+                    }
+                }
+            }
+        }
+
+        return null
+    }
+
+    private fun downloadDirectGif(url: String, workDir: File, jobId: String): File? = runCatching {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 30_000
+            setRequestProperty("User-Agent", "MonoDrop-Android/${BuildConfig.VERSION_NAME}")
+        }
+        if (conn.responseCode !in 200..299) return@runCatching null
+        val cleanPath = url.trim().substringBefore('?').substringBefore('#')
+        val rawName = cleanPath.substringAfterLast('/').ifBlank { "monodrop_$jobId.gif" }
+        val safeName = rawName.map { if (it.isLetterOrDigit() || it in "._-") it else '_' }.joinToString("")
+        val fileName = if (safeName.lowercase().endsWith(".gif") && safeName.length > 4) safeName else "monodrop_$jobId.gif"
+        val outFile = File(workDir, fileName)
+        conn.inputStream.use { input ->
+            outFile.outputStream().use { output -> input.copyTo(output) }
+        }
+        outFile
+    }.getOrNull()
 
     private fun buildRequest(job: DownloadJob, workDir: File, clearCache: Boolean): YoutubeDLRequest {
         val req = YoutubeDLRequest(job.url)

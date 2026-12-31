@@ -52,6 +52,179 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Extrae el ID numérico de un enlace de Twitter/X (`x.com`, `twitter.com`, `fxtwitter`, `vxtwitter`).
+pub fn extract_twitter_status_id(url: &str) -> Option<String> {
+    let lower = url.trim().to_lowercase();
+    if !(lower.contains("twitter.com/")
+        || lower.contains("x.com/")
+        || lower.contains("fxtwitter.com/")
+        || lower.contains("vxtwitter.com/")
+        || lower.contains("fixupx.com/"))
+    {
+        return None;
+    }
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| Regex::new(r"(?i)/status(?:es)?/(\d{5,})").ok())
+        .as_ref()?;
+    re.captures(url.trim())
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+/// Comprueba si una URL apunta directamente a un archivo `.gif` (Tenor, Giphy, CDN, etc.).
+pub fn is_direct_gif_url(url: &str) -> bool {
+    let clean = url.trim().split(['?', '#']).next().unwrap_or("");
+    clean.to_lowercase().ends_with(".gif")
+}
+
+/// Resuelve la URL directa de video/GIF de un tweet mediante FxTwitter (con respaldo VxTwitter)
+/// cuando `yt-dlp` no logra extraer `animated_gif` o tweets restringidos sin cookies.
+async fn resolve_twitter_media_url(
+    http: &reqwest::Client,
+    tweet_id: &str,
+) -> Option<(String, Option<String>)> {
+    // 1) FxTwitter API pública
+    let fx_url = format!("https://api.fxtwitter.com/status/{tweet_id}");
+    if let Ok(resp) = http
+        .get(&fx_url)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                if let Ok(data) = serde_json::from_str::<Value>(&text) {
+                    if let Some(tweet) = data.get("tweet") {
+                        let author = tweet
+                            .pointer("/author/screen_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("x");
+                        let text = tweet
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let title = if text.is_empty() {
+                            Some(format!("@{author} ({tweet_id})"))
+                        } else {
+                            Some(format!(
+                                "@{author} - {}",
+                                text.chars().take(60).collect::<String>()
+                            ))
+                        };
+
+                        let candidates = [
+                            tweet.pointer("/media/videos/0/url"),
+                            tweet.pointer("/quote/media/videos/0/url"),
+                        ];
+                        for cand in candidates.into_iter().flatten() {
+                            if let Some(u) = cand.as_str() {
+                                if is_valid_http_url(u) {
+                                    return Some((u.to_string(), title));
+                                }
+                            }
+                        }
+                        if let Some(all) = tweet.pointer("/media/all").and_then(|v| v.as_array()) {
+                            for item in all {
+                                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                if matches!(kind, "gif" | "video") {
+                                    if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
+                                        if is_valid_http_url(u) {
+                                            return Some((u.to_string(), title));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Respaldo VxTwitter API pública
+    let vx_url = format!("https://api.vxtwitter.com/Twitter/status/{tweet_id}");
+    if let Ok(resp) = http
+        .get(&vx_url)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                if let Ok(data) = serde_json::from_str::<Value>(&text) {
+                    let author = data
+                        .get("user_screen_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("x");
+                    let title = Some(format!("@{author} ({tweet_id})"));
+                    let arrays = [
+                        data.get("media_extended").and_then(|v| v.as_array()),
+                        data.pointer("/qrt/media_extended")
+                            .and_then(|v| v.as_array()),
+                    ];
+                    for arr in arrays.into_iter().flatten() {
+                        for item in arr {
+                            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            if matches!(kind, "gif" | "video") {
+                                if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
+                                    if is_valid_http_url(u) {
+                                        return Some((u.to_string(), title));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Descarga un archivo `.gif` directo por HTTP cuando `yt-dlp` no lo trata como video.
+async fn download_direct_gif(
+    http: &reqwest::Client,
+    url: &str,
+    output_dir: &str,
+    job_id: &str,
+) -> Result<String, String> {
+    let resp = http
+        .get(url)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("Error descargando GIF: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Error HTTP descargando GIF: {e}"))?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Error leyendo GIF: {e}"))?;
+    let clean_path = url.trim().split(['?', '#']).next().unwrap_or("");
+    let raw_name = clean_path.rsplit('/').next().unwrap_or("animation.gif");
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let final_name = if safe_name.to_lowercase().ends_with(".gif") && safe_name.len() > 4 {
+        safe_name
+    } else {
+        format!("monodrop_{job_id}.gif")
+    };
+    let dest = PathBuf::from(output_dir).join(final_name);
+    fs::write(&dest, &bytes).map_err(|e| format!("No se pudo guardar GIF: {e}"))?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
 /// Determina si un error de `yt-dlp` es transitorio/recuperable (caché en frío, HTTP 403,
 /// timeout, corte de red, etc.) frente a errores permanentes (video privado, 404, cookies).
 pub fn is_retryable_error(stderr: &str) -> bool {
@@ -589,6 +762,46 @@ async fn inspect_url_inner(
         .map_err(|e| format!("No se pudo ejecutar yt-dlp: {e}"))?;
 
     if !output.status.success() || output.stdout.is_empty() {
+        // Fallback para tweets con GIF/video que yt-dlp no detecta sin cookies
+        if let Some(tweet_id) = extract_twitter_status_id(url) {
+            if let Some((media_url, title)) = resolve_twitter_media_url(&core.http, &tweet_id).await
+            {
+                return Ok(MediaInfo {
+                    url: url.to_string(),
+                    title: title.unwrap_or_else(|| format!("Twitter GIF ({tweet_id})")),
+                    uploader: String::new(),
+                    platform: "X / Twitter".into(),
+                    duration_text: String::new(),
+                    is_playlist: false,
+                    playlist_count: 0,
+                    qualities: vec![QualityOption {
+                        value: "best".into(),
+                        label: if media_url.contains("tweet_video") {
+                            "GIF Original".into()
+                        } else {
+                            "Original".into()
+                        },
+                    }],
+                    thumb_rgba: None,
+                });
+            }
+        }
+        if is_direct_gif_url(url) {
+            return Ok(MediaInfo {
+                url: url.to_string(),
+                title: "GIF animado".into(),
+                uploader: String::new(),
+                platform: "GIF".into(),
+                duration_text: String::new(),
+                is_playlist: false,
+                playlist_count: 0,
+                qualities: vec![QualityOption {
+                    value: "best".into(),
+                    label: "GIF Original".into(),
+                }],
+                thumb_rgba: None,
+            });
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let msg = clean_error(&stderr);
         return Err(if msg.is_empty() {
@@ -1086,12 +1299,13 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
     });
     core.persist_history();
 
-    // Intento normal + reintento automático con --rm-cache-dir si hay HTTP 403 Forbidden
+    // Intento normal + reintento automático con caché limpia y fallback de Twitter/X GIFs
+    let mut active_job = job.clone();
     let mut final_ok = false;
     let mut final_stderr = String::new();
     for attempt in 0..2 {
         let clear_cache = attempt > 0;
-        let args = build_ytdlp_args(&job, &core.ffmpeg_dir(), clear_cache);
+        let args = build_ytdlp_args(&active_job, &core.ffmpeg_dir(), clear_cache);
 
         let mut cmd = Command::new(&ytdlp);
         cmd.args(&args)
@@ -1196,13 +1410,58 @@ async fn execute_download(core: Arc<SharedCore>, job_id: String, job: DownloadJo
         if final_ok || lock_unpoisoned(&core.stop_reasons).contains_key(&job_id) {
             break;
         }
-        if attempt == 0 && is_retryable_error(&final_stderr) {
-            warn!("job {job_id} failed on first attempt; retrying automatically with clean cache");
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_millis(700)) => {},
-                _ = stop_notify.notified() => break,
+        if attempt == 0 {
+            // Fallback 1: tweet de Twitter/X con GIF o video que yt-dlp no detecta sin cookies
+            if let Some(tweet_id) = extract_twitter_status_id(&active_job.url) {
+                if let Some((media_url, resolved_title)) =
+                    resolve_twitter_media_url(&core.http, &tweet_id).await
+                {
+                    info!("job {job_id} resolved Twitter/X GIF/media via fallback API");
+                    active_job.url = media_url;
+                    if let Some(t) = resolved_title {
+                        update_job(&core, &job_id, |j| {
+                            if j.title == j.url || j.title.is_empty() {
+                                j.title = t.clone();
+                            }
+                        });
+                    }
+                    continue;
+                }
             }
-            continue;
+            // Fallback 2: enlace directo a archivo .gif (Tenor, Giphy, CDN)
+            if is_direct_gif_url(&active_job.url) {
+                match download_direct_gif(
+                    &core.http,
+                    &active_job.url,
+                    &active_job.output_dir,
+                    &job_id,
+                )
+                .await
+                {
+                    Ok(saved_path) => {
+                        update_job(&core, &job_id, |j| {
+                            j.file_path = saved_path;
+                        });
+                        final_ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        final_stderr = format!("ERROR: {e}");
+                        break;
+                    }
+                }
+            }
+            // Fallback 3: reintento automático silencioso con caché limpia ante errores transitorios
+            if is_retryable_error(&final_stderr) {
+                warn!(
+                    "job {job_id} failed on first attempt; retrying automatically with clean cache"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(700)) => {},
+                    _ = stop_notify.notified() => break,
+                }
+                continue;
+            }
         }
         break;
     }
@@ -1747,6 +2006,23 @@ mod tests {
                 "https://www.tiktok.com/@a/video/1".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn test_twitter_status_id_and_direct_gif_detection() {
+        assert_eq!(
+            extract_twitter_status_id("https://x.com/user/status/1890123456789012345?s=20"),
+            Some("1890123456789012345".to_string())
+        );
+        assert_eq!(
+            extract_twitter_status_id("https://twitter.com/i/status/1234567890123"),
+            Some("1234567890123".to_string())
+        );
+        assert_eq!(extract_twitter_status_id("https://youtu.be/abc123"), None);
+        assert!(is_direct_gif_url(
+            "https://media.tenor.com/abc/demo.gif?itemid=1"
+        ));
+        assert!(!is_direct_gif_url("https://example.com/video.mp4"));
     }
 
     #[test]
